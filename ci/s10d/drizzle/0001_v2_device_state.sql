@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS llmd_v2_device_state (agent_id TEXT PRIMARY KEY NOT NULL, rev INTEGER NOT NULL CHECK(rev>0), data TEXT NOT NULL);

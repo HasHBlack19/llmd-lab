@@ -1,0 +1,49 @@
+name: S10D native MCP and hosted authority acceptance
+on:
+  push:
+    branches: [ci/s10d-native-authority]
+    paths: ['ci/s10d/**', '.github/workflows/s10d.yml']
+permissions:
+  contents: read
+jobs:
+  node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: ci/s10d
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.1'
+      - name: Deterministic compatibility-only bundle
+        run: |
+          set -euo pipefail
+          node build.mjs --compat
+          sha256sum compat-bundle.mjs compat-bundle.mjs.manifest.json > /tmp/compat-hashes
+          node build.mjs --compat
+          sha256sum -c /tmp/compat-hashes
+          node --check compat-bundle.mjs
+          node --test test-native.mjs
+      - name: Deterministic full disabled-capable bundle
+        run: |
+          set -euo pipefail
+          node build.mjs --full
+          sha256sum bundle.mjs bundle.mjs.manifest.json > /tmp/full-hashes
+          node build.mjs --full
+          sha256sum -c /tmp/full-hashes
+          node --check bundle.mjs
+      - name: Full native and SQLite authority regressions
+        run: |
+          node --experimental-transform-types --test test-native-full.mjs test/authority.test.mjs test/authority-native.test.mjs test/bundle-integration.test.ts test-initializer.mjs test-init-races.mjs test-init-native.mjs test-migrations.mjs
+      - name: Preserve bundle manifests
+        if: always()
+        run: |
+          for f in compat-bundle.mjs.manifest.json bundle.mjs.manifest.json; do
+            if [[ -f "$f" ]]; then cat "$f"; fi
+          done
+          echo 'Local synthetic validation only, not hosted identity, D1 or terminal evidence.' >> "$GITHUB_STEP_SUMMARY"
