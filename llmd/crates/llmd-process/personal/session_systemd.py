@@ -50,6 +50,67 @@ mono = journal.mono
 transaction = journal.transaction
 
 
+def failure_location(exc):
+    # Only trusted source locations and a fixed exception taxonomy; never
+    # format the exception, request, environment, subprocess output or locals.
+    if isinstance(exc, sqlite3.Error):
+        kind = "sqlite"
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        kind = "subprocess_timeout"
+    elif isinstance(exc, subprocess.SubprocessError):
+        kind = "subprocess"
+    elif isinstance(exc, OSError):
+        kind = "os"
+    elif isinstance(exc, ValueError):
+        kind = "denied"
+    else:
+        kind = "other"
+    locations = []
+    tb = exc.__traceback__
+    while tb is not None:
+        for module, namespace in (("session_systemd", globals()),
+                                  ("finite", vars(finite)),
+                                  ("journal", vars(journal))):
+            if tb.tb_frame.f_globals is namespace:
+                locations.append(module + ":" + str(tb.tb_lineno))
+                break
+        tb = tb.tb_next
+    return kind + "@" + ",".join(locations[-8:])
+
+
+def failure_diagnostic(event, exc=None, detail=""):
+    # Called after the existing fail-closed action/attempt. Logging failure
+    # cannot change a broker result, restart a session, or bypass a check.
+    try:
+        location = failure_location(exc) if exc is not None else "none"
+        print("llmd-session diagnostic event=" + event + " failure=" + location
+              + " " + detail, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def start_diagnostic(exc, observed, poll_error):
+    # Only enumerated systemd states, never arbitrary property values or PTY
+    # content. A last sampled state is not a reap or containment certificate.
+    try:
+        obs = observed or {}
+        fields = []
+        for key, allowed in (
+                ("LoadState", ("loaded", "not-found", "error", "masked")),
+                ("ActiveState", ("active", "activating", "inactive", "failed", "deactivating")),
+                ("SubState", ("running", "dead", "failed", "start", "start-pre", "exited", "stop"))):
+            value = obs.get(key)
+            fields.append(key + "=" + (value if value in allowed else "unobserved"))
+        pid = obs.get("MainPID")
+        fields.append("main_pid=" + ("zero" if pid == "0" else
+                      "positive" if isinstance(pid, str) and pid.isdecimal() and int(pid) > 0
+                      else "unobserved"))
+        fields.append("poll_failure=" + (failure_location(poll_error) if poll_error is not None else "none"))
+        failure_diagnostic("start", exc, " ".join(fields))
+    except Exception:
+        pass
+
+
 def unit(scope):
     require(finite.GEN.fullmatch(scope))
     return "llmdsess-" + scope + ".service"
@@ -688,7 +749,8 @@ def guardian_step(db, previous, now, tick, identity, kill, clock=None):
                         break
                     # Current absolute/authority expiry is irreversible
                     # even if AUTH or HANDOFF changed the observed revision.
-                    irrevocable = (clock_bad or stopped_intent(b)
+                    already_latched = stopped_intent(b)
+                    irrevocable = (clock_bad or already_latched
                                    or actual_r["state"] in ("STOPPING", "UNKNOWN")
                                    or not within_lifetime(b, *current, actual_m["handoff"])
                                    or ((actual_r["state"] != "PREPARED" or actual_m["seq"])
@@ -704,6 +766,14 @@ def guardian_step(db, previous, now, tick, identity, kill, clock=None):
                                 and not fresh(b, m, *current))
                             or not within_lifetime(b, *current, m["handoff"]))
                     if stop:
+                        # Record the predicate from the same coherent snapshot;
+                        # do not make a second identity or clock decision.
+                        reason = ("clock" if clock_bad else
+                                  "latched" if already_latched else
+                                  "state" if r["state"] in ("STOPPING", "UNKNOWN") else
+                                  "lifetime" if not within_lifetime(b, *current, m["handoff"]) else
+                                  "freshness" if (r["state"] != "PREPARED" or m["seq"]) and
+                                  not fresh(b, m, *current) else "identity")
                         # Latch under the coherent read snapshot, no writer
                         # lock before independent exact-scope signal.
                         try:
@@ -711,7 +781,11 @@ def guardian_step(db, previous, now, tick, identity, kill, clock=None):
                         except OSError:
                             pass
                 if stop:
-                    emergency_stop(db, b, m, kill)
+                    try:
+                        emergency_stop(db, b, m, kill)
+                    finally:
+                        if not already_latched:
+                            failure_diagnostic("guardian_stop", detail="reason=" + reason)
                 break
         return current
     except sqlite3.Error:
@@ -868,6 +942,7 @@ class Backend:
             self.db.execute("UPDATE records SET state='STARTING' WHERE session=?", (b["session"],))
         master = slave = None
         outer = []
+        last_observation = last_poll_error = None
         try:
             master, slave = os.openpty()
             import tty
@@ -894,11 +969,12 @@ class Backend:
             while mono() < until:
                 try:
                     obs = properties(b["scope"])
+                    last_observation = obs
                     if obs["ActiveState"] == "active" and int(obs["MainPID"]) > 0:
                         v = obs
                         break
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    last_poll_error = error
                 time.sleep(.01)
             require(v is not None and identity_ok(v, b["scope"]))
             process_identity(v, b["scope"])
@@ -931,11 +1007,12 @@ class Backend:
                 self.db.execute("UPDATE records SET state='RUNNING' WHERE session=?", (b["session"],))
             result, outer = outer, []
             return "TERMINAL", result
-        except BaseException:
+        except BaseException as error:
             try:
                 self.stop(b)
-            except Exception:
-                pass
+            except Exception as cleanup_error:
+                failure_diagnostic("start_cleanup", cleanup_error)
+            start_diagnostic(error, last_observation, last_poll_error)
             raise
         finally:
             for fd in [master, slave, *outer]:
@@ -1432,6 +1509,7 @@ def serve(db, uid):
                 fds = []
                 effect_binding = None
                 control_binding = None
+                diagnostic_verb = None
                 try:
                     peer_pid, peer, peer_gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     require(peer == uid)
@@ -1447,6 +1525,8 @@ def serve(db, uid):
                         raise ValueError("request bound")
                     require(0 < len(data) <= journal.MAX_LINE and data.endswith(b"\n") and data.count(b"\n") == 1)
                     parts = data[:-1].decode("ascii").split(" ")
+                    if parts[0] in ("ALLOC", "BIND", "AUTH", "ARM", "START", "OBSERVE", "HANDOFF", "REVOKE", "STOP", "RECOVER", "AMBIGUOUS", "EFFECT", "IDENTITY"):
+                        diagnostic_verb = parts[0]
                     if parts[0] == "EFFECT":
                         effect_binding = parse_binding(parts[1:12])
                     if parts[0] in ("BIND", "ARM", "START", "OBSERVE", "AUTH", "HANDOFF", "REVOKE", "STOP", "RECOVER", "AMBIGUOUS"):
@@ -1465,7 +1545,7 @@ def serve(db, uid):
                     anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))] if fds else []
                     require(conn.sendmsg([reply[:1].encode()], anc) == 1)
                     conn.sendall(reply[1:].encode()+b"\n")
-                except Exception:
+                except Exception as error:
                     if control_binding is not None:
                         try:
                             original, meta = read_scope(scope_record(control_binding["scope"]))
@@ -1484,6 +1564,8 @@ def serve(db, uid):
                         conn.sendall(b"UNKNOWN\n")
                     except OSError:
                         pass
+                    if diagnostic_verb is not None:
+                        failure_diagnostic("ipc_unknown", error, "verb=" + diagnostic_verb)
                 finally:
                     for fd in fds:
                         os.close(fd)
