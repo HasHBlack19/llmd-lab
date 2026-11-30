@@ -66,6 +66,8 @@ class Cross(unittest.TestCase):
             else:
                 self.assertEqual(drive(call,"agent",driver.append,wall=lambda:100),"fixed-session")
                 proc.stdin.write('{"finish":true}\n');proc.stdin.flush()
+            # Signal EOF to readline before waiting for its event loop to exit.
+            proc.stdin.close()
             self.assertEqual(proc.wait(timeout=5),0)
         finally:
             if proc.poll() is None: proc.kill();proc.wait(timeout=5)

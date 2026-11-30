@@ -1,0 +1,49 @@
+name: S14 targeted cross-language regression
+on:
+  push:
+    branches: [ci/s14-cross-only]
+    paths: ['ci/s13/test_cross.py', '.github/workflows/s14-cross-only.yml']
+permissions:
+  contents: read
+jobs:
+  cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-noble-x64-rust1931-v1-${{ hashFiles('llmd/Cargo.lock') }}
+      - name: Generate actual Scheduler heartbeat only
+        working-directory: llmd
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.93.1 --profile minimal
+          cargo +1.93.1 fetch --locked
+          export LLMD_S14_HEARTBEATS="$RUNNER_TEMP/heartbeat-wire.jsonl"
+          cargo +1.93.1 test --locked --offline -p llmd-agent s14_hosted_heartbeat_wire
+          test -s "$LLMD_S14_HEARTBEATS"
+          python3 -c 'import json,sys; rows=[json.loads(s) for s in open(sys.argv[1])]; assert [r["state"] for r in rows]==["before_open","active","after_close","final_idle"]' "$LLMD_S14_HEARTBEATS"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.1'
+      - name: Worker, Scheduler and broker-read regression only
+        working-directory: ci/s13-site
+        run: |
+          set -euo pipefail
+          node build.mjs --full
+          cd ../s13
+          export LLMD_S14_HEARTBEATS="$RUNNER_TEMP/heartbeat-wire.jsonl"
+          python3 -B -m unittest -v test_cross
+      - name: Scope
+        if: always()
+        run: echo 'Targeted offline cross tests only; prior full workspace and other job evidence separate; no real Site or VM.' >> "$GITHUB_STEP_SUMMARY"
