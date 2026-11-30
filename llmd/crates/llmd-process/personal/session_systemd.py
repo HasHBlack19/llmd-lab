@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import uuid
+from urllib.parse import urlsplit
 import sqlite3
 
 # Isolated Python omits the script directory. Only the root-owned install
@@ -416,6 +417,10 @@ def open_production(path, initialize=False):
         session TEXT PRIMARY KEY, binding TEXT NOT NULL, inode INTEGER NOT NULL,
         invocation TEXT NOT NULL, attempted INTEGER NOT NULL,
         cleanup INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS site_acceptance_pins (
+        session TEXT PRIMARY KEY, namespace TEXT NOT NULL UNIQUE,
+        marker TEXT NOT NULL UNIQUE, peer_pid INTEGER NOT NULL,
+        peer_identity TEXT NOT NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS receipt_identity ON accepted_receipts(receipt)")
     return db
 
@@ -515,7 +520,7 @@ def verified_stop(db, r):
             and (not m["attempted"] or finite.GEN.fullmatch(m["invocation"])))
 
 
-def allocate(db, actor, wire):
+def allocate(db, actor, wire, site=None):
     require(journal.ID.fullmatch(actor))
     job = opening_job(wire)
     with transaction(db):
@@ -545,6 +550,12 @@ def allocate(db, actor, wire):
         require(session != scope and session not in identities and scope not in identities)
         db.execute("INSERT INTO records VALUES(?,?,?,?,NULL,'ALLOCATED',NULL,NULL)",
                    (session, scope, actor, wire))
+        if site is not None:
+            acceptance_open(actor, job, site)
+            require(site_authority(site["_peer_pid"], site["agent_uid"], site["agent_gid"]) == site)
+            db.execute("INSERT INTO site_acceptance_pins VALUES(?,?,?,?,?)",
+                       (session, site["_namespace"], site["_marker"], site["_peer_pid"],
+                        site["_peer_identity"]))
     return "ALLOC " + session + " " + scope
 
 
@@ -803,14 +814,24 @@ def guardian_step(db, previous, now, tick, identity, kill, clock=None):
         return sample()
 
 class Backend:
-    def __init__(self, db):
+    def __init__(self, db, installed=False):
         self.db = db
+        self.installed = installed
         self.relays = {}
         self.children = {}
         self.terminals = {}
         self.clock_sample = (wall(), mono())
 
+    def authority(self, b):
+        if self.installed:
+            hosted = site_pin_check(self.db, b)
+            if hosted:
+                self.clock()
+            return hosted
+        return False
+
     def bind(self, b, lim):
+        self.authority(b)
         require(b["boot"] == local_id() and b["broker"] == generation())
         require(within_lifetime(b, wall(), mono(), False))
         finite.root_dir(CG)
@@ -830,6 +851,7 @@ class Backend:
         with transaction(self.db):
             require(within_lifetime(b, wall(), mono(), False))
             require(not stopped_intent(b))
+            self.authority(b)
             ctl("start", scope_slice(b["scope"]))
             ctl("set-property", "--runtime", scope_slice(b["scope"]), *finite.limit_props(lim))
             finite.root_dir(path)
@@ -837,6 +859,7 @@ class Backend:
             require(not finite.populated(path))
             inode = path.stat().st_ino
             register_scope(b, inode)
+            self.authority(b)
             require(not stopped_intent(b) and within_lifetime(b, wall(), mono(), False))
             self.db.execute("INSERT INTO scope_meta(session,inode,guardian,mem,tasks,cpu) VALUES(?,?,?,?,?,?)",
                             (b["session"], inode, guardian_id, lim["mem"], lim["tasks"], lim["cpu"]))
@@ -874,6 +897,7 @@ class Backend:
         if verb == "REVOKE":
             return self.revoke(b, seq)
         require(verb in ("AUTH", "HANDOFF"))
+        self.authority(b)
         # This is a trusted local agent endpoint, not remote authentication.
         # I01 must call only from the accepted D13 feed/current policy path.
         with transaction(self.db):
@@ -881,6 +905,7 @@ class Backend:
             require(not stopped_intent(b) and r["state"] in ("PREPARED", "ARMED", "STARTING", "RUNNING"))
             require(scope_ok(b, m) and b["broker"] == generation())
             require(m["seq"] < seq <= MAX_SAFE)
+            self.authority(b)
             # Sample only after acquiring the writer transaction.
             now, tick = self.clock()
             require(within_lifetime(b, now, tick, m["handoff"]))
@@ -914,6 +939,7 @@ class Backend:
         return "CONTROL", []
 
     def active(self, b, expected):
+        self.authority(b)
         r, m = lookup(self.db, b)
         require(not stopped_intent(b))
         require(r["state"] == expected)
@@ -961,6 +987,7 @@ class Backend:
             import tty
             tty.setraw(slave)
             fcntl.ioctl(slave, 0x5414, struct.pack("HHHH", b["rows"], b["cols"], 0, 0))
+            hosted = self.authority(b)
             gate_end, gate_wall, budget, lifetime = launch_budgets(b, *self.clock())
             r = dict(limits(m), profile="tty", rows=b["rows"], cols=b["cols"],
                      end=gate_end, deadline=gate_wall)
@@ -969,6 +996,11 @@ class Backend:
             props += ["User="+CHILD_USER, "Group="+CHILD_USER, "TemporaryFileSystem=/work:"+workspace,
                       "Slice=" + scope_slice(b["scope"]), "BindsTo=" + GUARD + " " + BROKER,
                       "After=" + GUARD + " " + BROKER]
+            if hosted:
+                props = [p for p in props if not p.startswith("ProtectHome=")]
+                props += ["ProtectHome=yes", "PrivateNetwork=yes",
+                          "RestrictAddressFamilies=AF_UNIX",
+                          "InaccessiblePaths=/run/llmd-session -/run/llmd-personal"]
             args = [finite.SYSTEMDRUN, "--quiet", "--pipe", "--unit=" + unit(b["scope"]),
                     *["--property=" + x for x in props], "--", finite.GATE,
                     "tty", str(gate_end), str(gate_wall), "0"]
@@ -991,6 +1023,11 @@ class Backend:
                 time.sleep(.01)
             require(v is not None and identity_ok(v, b["scope"]))
             process_identity(v, b["scope"])
+            if hosted:
+                pid = int(v["MainPID"])
+                require(os.stat("/proc/%d/ns/net" % pid).st_ino != os.stat("/proc/self/ns/net").st_ino)
+                require(ctl("show", "-p", "PrivateNetwork", "--value", unit(b["scope"])).strip() == "yes")
+                require(ctl("show", "-p", "ProtectHome", "--value", unit(b["scope"])).strip() == "yes")
             finite.finite_limits(scope_path(b) / unit(b["scope"]), r)
             require(finite.populated(scope_path(b)))
             with transaction(self.db):
@@ -1095,6 +1132,18 @@ class Backend:
                 require(tick < end <= MAX_SAFE)
                 if b["end"] is not None:
                     end = min(b["end"], end)
+                if self.authority(b):
+                    # Only the three fixed hosted effects, once in order.
+                    # The trusted Rust scheduler still owns cloud receipt and
+                    # fence correlation; local success never mints a receipt.
+                    prior = self.db.execute(
+                        "SELECT wire,outcome FROM effect_attempts WHERE session=? ORDER BY rowid",
+                        (b["session"],)).fetchall()
+                    sequence = ("terminal_write", "terminal_read", "terminal_resize")
+                    require(len(prior) < len(sequence) and op == sequence[len(prior)])
+                    require(all(row["outcome"] is not None
+                                and followup(b, row["wire"])["request"]["operation"]["kind"] == sequence[i]
+                                for i, row in enumerate(prior)))
                 journal_admission(self.db, "effect_attempts", MAX_EFFECT_ATTEMPTS)
                 for row in self.db.execute("SELECT wire FROM records"):
                     old = opening_job(row["wire"])
@@ -1112,6 +1161,7 @@ class Backend:
                 require(not b["live"] and payload["cursor"] == 0 and payload["max_bytes"] == 256)
                 require(terminal[1] == 0)
                 def read_checkpoint():
+                    self.authority(b)
                     r, current = lookup(self.db, b)
                     now, tick = self.clock()
                     require(r["state"] == "RUNNING" and current["handoff"]
@@ -1120,12 +1170,15 @@ class Backend:
                     return tick
                 collected = acceptance_read(terminal[0], terminal[2], read_checkpoint,
                                             min(end, tick + ACCEPTANCE_READ_WAIT_MS))
+                if self.authority(b):
+                    require(re.search(rb"(?:^|\n)LLMD_OK\r?\n", collected[0]))
             # Attempt is durable before entering the effect transaction.
             # The independent stop latch is checked even if journal seal
             # is blocked by this transaction.
             with transaction(self.db):
                 self.active(b, "RUNNING")
                 def checkpoint():
+                    self.authority(b)
                     r, m = lookup(self.db, b)
                     now, tick = self.clock()
                     require(not stopped_intent(b) and r["state"] == "RUNNING" and m["handoff"]
@@ -1173,6 +1226,7 @@ class Backend:
                                 (encoded, b["session"], request["request_id"]))
             # A late commit/response or independently latched stop is not
             # a positive observation, even before the operation deadline.
+            self.authority(b)
             now, tick = self.clock()
             require(not stopped_intent(b) and fresh(b, m, now, tick)
                     and now < deadline and tick < end)
@@ -1184,6 +1238,7 @@ class Backend:
             raise
 
     def observe(self, b):
+        self.authority(b)
         r, m = lookup(self.db, b)
         state = r["state"]
         require(not stopped_intent(b) and state in ("PREPARED", "ARMED", "RUNNING"))
@@ -1291,12 +1346,14 @@ class Backend:
             self.db.execute("UPDATE records SET state='STOPPED' WHERE session=?", (b["session"],))
         return "STOPPED", []
 
-    def dispatch(self, parts, acceptance=False):
+    def dispatch(self, parts, acceptance=False, site=None):
         require(parts and all(parts))
         verb = parts[0]
         if verb == "ALLOC":
             require(len(parts) == 3)
-            return allocate(self.db, parts[1], parts[2]), []
+            if site is not None:
+                self.clock()
+            return allocate(self.db, parts[1], parts[2], site), []
         if verb == "IDENTITY":
             require(len(parts) == 1)
             return "IDENTITY " + local_id() + " " + generation(), []
@@ -1379,7 +1436,162 @@ def validate_acceptance(c, now):
     require(len({c["agent_uid"], c["session_uid"], c["operator_uid"]}) == 3)
 
 
+
+SITE_MARKER = "site-acceptance-v1.json"
+SITE_VERSION = "llmd-session-site-acceptance-v1"
+SITE_EVIDENCE = "site-evidence-v1"
+_site_exe_cache = None
+
+
+def site_file(name, limit):
+    def identity(s):
+        return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid,
+                s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    fd = os.open(RUN / name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        s = os.fstat(f.fileno())
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1
+                and not s.st_mode & 0o022 and 0 < s.st_size <= limit)
+        data = f.read(limit + 1)
+        stamp = identity(s)
+        require(len(data) == s.st_size and identity(os.fstat(f.fileno())) == stamp
+                and identity((RUN / name).lstat()) == stamp)
+        return data, stamp
+
+
+def validate_site_acceptance(c, now):
+    journal.keys(c, "version source_sha client_sha256 evidence_sha256 boot broker guardian "
+                 "broker_pid agent_uid agent_gid session_uid operator_uid time_namespace expires_at "
+                 "origin actor agent epoch operator_generation device_generation device_hash profile")
+    require(c["version"] == SITE_VERSION and c["profile"] == "fixed-real-v1")
+    require(isinstance(c["source_sha"], str) and re.fullmatch(r"[a-f0-9]{40}", c["source_sha"]))
+    for key in ("client_sha256", "evidence_sha256", "device_hash"):
+        require(isinstance(c[key], str) and re.fullmatch(r"[a-f0-9]{64}", c[key]))
+    for key in ("boot", "actor", "agent", "epoch", "operator_generation", "device_generation"):
+        require(isinstance(c[key], str) and journal.ID.fullmatch(c[key]))
+    for key in ("broker", "guardian"):
+        require(isinstance(c[key], str) and finite.GEN.fullmatch(c[key]))
+    for key in ("broker_pid", "agent_uid", "agent_gid", "session_uid", "operator_uid", "time_namespace", "expires_at"):
+        require(type(c[key]) is int and 0 < c[key] <= MAX_SAFE)
+    require(c["broker_pid"] > 1 and now < c["expires_at"] <= now + 120000)
+    require(len({c["agent_uid"], c["session_uid"], c["operator_uid"]}) == 3)
+    require(c["actor"] != "actor-a" and c["agent"] != "device-a")
+    origin = c["origin"]
+    require(isinstance(origin, str) and 0 < len(origin) <= 261)
+    u = urlsplit(origin)
+    require(u.scheme == "https" and u.hostname and origin == "https://" + u.hostname
+            and re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", u.hostname)
+            and "." in u.hostname
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in u.hostname.split("."))
+            and not u.hostname.split(".")[-1].isdigit())
+
+
+def proc_start(pid):
+    raw = pathlib.Path("/proc/%d/stat" % pid).read_text()
+    parts = raw.rsplit(")", 1)
+    require(len(parts) == 2)
+    fields = parts[1].split()
+    require(len(fields) > 19 and fields[0] not in ("Z", "X", "x"))
+    return journal.integer(fields[19])
+
+
+def site_peer_identity(c, pid, uid, gid, guardian_pid):
+    global _site_exe_cache
+    require(pid > 1 and guardian_pid > 1)
+    start = proc_start(pid)
+    require(uid == c["agent_uid"] == pwd.getpwnam("llmd-client").pw_uid
+            and gid == c["agent_gid"] == pwd.getpwnam("llmd-client").pw_gid
+            and c["session_uid"] == pwd.getpwnam(CHILD_USER).pw_uid)
+    require(pwd.getpwuid(c["operator_uid"]).pw_uid == c["operator_uid"]
+            and c["operator_uid"] != pwd.getpwnam("llmd-personal").pw_uid)
+    child = pwd.getpwnam(CHILD_USER)
+    require(child.pw_gid not in (0, gid)
+            and os.getgrouplist(child.pw_name, child.pw_gid) == [child.pw_gid]
+            and os.getgrouplist("llmd-client", gid) == [gid])
+    for member in (pid, c["broker_pid"], guardian_pid):
+        require(os.stat("/proc/%d/ns/time" % member).st_ino == c["time_namespace"])
+    status = dict(line.split(":", 1) for line in pathlib.Path("/proc/%d/status" % pid).read_text().splitlines())
+    require(status["Uid"].split() == [str(uid)] * 4 and status["Gid"].split() == [str(gid)] * 4
+            and all(v == str(gid) for v in status["Groups"].split())
+            and status["NoNewPrivs"].strip() == "1"
+            and all(int(status[k].strip(), 16) == 0 for k in ("CapInh", "CapPrm", "CapEff", "CapAmb")))
+    def exe_stamp(s):
+        return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    exe_path = "/proc/%d/exe" % pid
+    with open(exe_path, "rb") as exe:
+        s = os.fstat(exe.fileno())
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0
+                and not s.st_mode & 0o6022 and 0 < s.st_size <= 128 * 1024 * 1024)
+        stamp = exe_stamp(s)
+        cache_key = (pid, start, stamp)
+        # Each broker/guardian process independently hashes the protected
+        # executable; cache only unchanged inode metadata and PID start time.
+        if _site_exe_cache is None or _site_exe_cache[0] != cache_key:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: exe.read(65536), b""):
+                digest.update(chunk)
+            require(exe_stamp(os.fstat(exe.fileno())) == stamp)
+            _site_exe_cache = (cache_key, digest.hexdigest())
+        require(_site_exe_cache[1] == c["client_sha256"])
+    require(proc_start(pid) == start and exe_stamp(os.stat(exe_path)) == stamp)
+    return hashlib.sha256(repr(cache_key).encode("ascii")).hexdigest()
+
+
+def site_authority(pid, uid, gid, guardian=False):
+    finite.root_dir(RUN)
+    require(not os.path.lexists(RUN / "acceptance-v1.json"))
+    data, stamp = site_file(SITE_MARKER, 8192)
+    c = json.loads(data.decode("utf-8"), object_pairs_hook=finite.unique,
+                   parse_int=journal.integer, parse_float=journal.invalid_number,
+                   parse_constant=journal.invalid_number)
+    validate_site_acceptance(c, wall())
+    require(c["boot"] == local_id() and c["broker"] == generation())
+    if guardian:
+        require(c["guardian"] == os.environ.get("INVOCATION_ID"))
+        require(c["broker_pid"] == int(ctl("show", "-p", "MainPID", "--value", BROKER).strip()))
+        guardian_pid = os.getpid()
+    else:
+        require(c["broker_pid"] == os.getpid() and c["guardian"] == guard_identity())
+        guardian_pid = int(ctl("show", "-p", "MainPID", "--value", GUARD).strip())
+    require(os.stat("/proc/self/ns/time").st_ino == c["time_namespace"])
+    evidence, evidence_stamp = site_file(SITE_EVIDENCE, 65536)
+    require(hashlib.sha256(evidence).hexdigest() == c["evidence_sha256"])
+    peer_identity = site_peer_identity(c, pid, uid, gid, guardian_pid)
+    require(site_file(SITE_MARKER, 8192) == (data, stamp)
+            and site_file(SITE_EVIDENCE, 65536) == (evidence, evidence_stamp)
+            and not os.path.lexists(RUN / "acceptance-v1.json"))
+    validate_site_acceptance(c, wall())
+    c["_marker"] = hashlib.sha256(data + repr((stamp, evidence_stamp)).encode("ascii")).hexdigest()
+    namespace = [c[k] for k in ("actor", "agent", "epoch", "operator_generation", "device_generation")]
+    c["_namespace"] = hashlib.sha256(json.dumps(namespace).encode("ascii")).hexdigest()
+    c["_peer_pid"] = pid
+    c["_peer_identity"] = peer_identity
+    return c
+
+
+def site_pin_check(db, b, guardian=False, peer_config=None):
+    row = db.execute("SELECT * FROM site_acceptance_pins WHERE session=?", (b["session"],)).fetchone()
+    if row is None:
+        # A missing pin cannot reinterpret any hosted binding as legacy,
+        # even after marker removal or partial journal corruption.
+        require(not os.path.lexists(RUN / SITE_MARKER)
+                and b["actor"] == "actor-a"
+                and opening_job(b["wire"])["request"]["agent_id"] == "device-a")
+        return False
+    client = pwd.getpwnam("llmd-client")
+    c = site_authority(row["peer_pid"], client.pw_uid, client.pw_gid, guardian)
+    require((c["_namespace"], c["_marker"], c["_peer_pid"], c["_peer_identity"]) ==
+            (row["namespace"], row["marker"], row["peer_pid"], row["peer_identity"]))
+    if peer_config is not None:
+        require(c == peer_config)
+    acceptance_binding(b, c)
+    return True
+
+
 def acceptance_peer(pid, uid, gid):
+    if os.path.lexists(RUN / SITE_MARKER):
+        return site_authority(pid, uid, gid)
     finite.root_dir(RUN)
     c = json.loads(acceptance_file("acceptance-v1.json", 8192), object_pairs_hook=finite.unique)
     validate_acceptance(c, wall())
@@ -1444,9 +1656,12 @@ def acceptance_read(fd, eof, checkpoint, wait_end):
     return bytes(data), eof
 
 
-def acceptance_open(actor, job):
+def acceptance_open(actor, job, config=None):
     request = job["request"]
-    require(actor == "actor-a" and request["agent_id"] == "device-a")
+    if config is not None and config["version"] == SITE_VERSION:
+        require(actor == config["actor"] and request["agent_id"] == config["agent"])
+    else:
+        require(actor == "actor-a" and request["agent_id"] == "device-a")
     require(request["operation"] == dict(kind="terminal_open",
             payload=dict(profile_id="personal-shell", rows=24, cols=80, ttl_ms=30000)))
 
@@ -1456,13 +1671,16 @@ def acceptance_binding(b, config):
             and b["expires"] <= config["expires_at"])
     require((b["boot"], b["broker"], b["policy"]) ==
             (config["boot"], config["broker"], config["guardian"]))
-    acceptance_open(b["actor"], opening_job(b["wire"]))
+    acceptance_open(b["actor"], opening_job(b["wire"]), config)
 
 
-def acceptance_guard(b):
+def acceptance_guard(b, db=None):
     # The guardian independently denies removed/expired review authority,
     # even if the client cannot poll or deliver a revoke.
     try:
+        if db is not None and site_pin_check(db, b, guardian=True):
+            return True
+        require(not os.path.lexists(RUN / SITE_MARKER))
         finite.root_dir(RUN)
         c = json.loads(acceptance_file("acceptance-v1.json", 8192), object_pairs_hook=finite.unique)
         validate_acceptance(c, wall())
@@ -1473,14 +1691,14 @@ def acceptance_guard(b):
         require(hashlib.sha256(acceptance_file("acceptance-ca.pem", 16384)).hexdigest() == c["ca_sha256"])
         acceptance_binding(b, c)
         return True
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError):
         return False
 
 
 def acceptance_operation(parts, binding, effect_binding, config):
     if parts[0] == "ALLOC":
         require(len(parts) == 3)
-        acceptance_open(parts[1], opening_job(parts[2]))
+        acceptance_open(parts[1], opening_job(parts[2]), config)
     elif binding is not None or effect_binding is not None:
         b = binding if binding is not None else effect_binding
         acceptance_binding(b, config)
@@ -1491,6 +1709,8 @@ def acceptance_operation(parts, binding, effect_binding, config):
             payload = op["payload"]
             if op["kind"] == "terminal_write":
                 require(payload["write_id"] == "write-fixed" and decode_data(payload["data"]) == FIXED_WRITE)
+                if config["version"] == SITE_VERSION:
+                    require(payload["data"] == dict(encoding="hex", data=FIXED_WRITE.hex()))
             elif op["kind"] == "terminal_read":
                 require(payload["cursor"] == 0 and payload["max_bytes"] == 256)
             else:
@@ -1498,7 +1718,7 @@ def acceptance_operation(parts, binding, effect_binding, config):
 
 
 def serve(db, uid):
-    backend = Backend(db)
+    backend = Backend(db, installed=True)
     recover_unbound(db)
     # Restart never adopts live state. Stop exact old binding only.
     for r in db.execute("SELECT binding FROM records WHERE binding IS NOT NULL AND state != 'STOPPED'").fetchall():
@@ -1551,10 +1771,16 @@ def serve(db, uid):
                         require(parts[0] in ("STOP", "RECOVER", "AMBIGUOUS", "REVOKE"))
                     if effect_binding is not None:
                         require(not effect_binding["live"])
+                    site = None
                     if parts[0] not in ("STOP", "RECOVER", "AMBIGUOUS", "REVOKE"):
                         config = acceptance_peer(peer_pid, peer, peer_gid)
                         acceptance_operation(parts, control_binding, effect_binding, config)
-                    reply, fds = backend.dispatch(parts, acceptance=effect_binding is not None)
+                        if config["version"] == SITE_VERSION:
+                            site = config
+                        binding = control_binding if control_binding is not None else effect_binding
+                        if binding is not None:
+                            require(site_pin_check(db, binding, peer_config=config) == (site is not None))
+                    reply, fds = backend.dispatch(parts, acceptance=effect_binding is not None, site=site)
                     anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))] if fds else []
                     require(conn.sendmsg([reply[:1].encode()], anc) == 1)
                     conn.sendall(reply[1:].encode()+b"\n")
@@ -1618,7 +1844,7 @@ def main():
                     previous = guardian_step(db, previous, wall(), mono(),
                                              lambda b, m: scope_ok(b, m) and b["broker"] == generation()
                                              and m["guardian"] == os.environ.get("INVOCATION_ID")
-                                             and acceptance_guard(b), kill_exact,
+                                             and acceptance_guard(b, db), kill_exact,
                                              clock=lambda: (wall(), mono()))
                 except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
                     try:

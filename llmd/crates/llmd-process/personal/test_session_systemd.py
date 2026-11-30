@@ -1069,5 +1069,205 @@ class AcceptanceGateTest(unittest.TestCase):
                 s.acceptance_open("actor-a", dict(request=dict(agent_id="device-a", operation=bad)))
 
 
+
+class HostedAcceptanceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        for key in ("STATE", "RUN"):
+            p = patch.object(s, key, root)
+            p.start()
+            self.addCleanup(p.stop)
+        self.db = s.open_production(str(root / "journal"), True)
+        self.addCleanup(self.db.close)
+        self.now, self.tick = j.wall(), j.mono()
+        self.c = dict(version=s.SITE_VERSION, source_sha="a"*40,
+                      client_sha256="b"*64, evidence_sha256="c"*64,
+                      boot="boot", broker="d"*32, guardian="e"*32,
+                      broker_pid=123, agent_uid=1001, agent_gid=1001,
+                      session_uid=1002, operator_uid=1003, time_namespace=42,
+                      expires_at=self.now+60000, origin="https://reviewed.invalid",
+                      actor="real-actor", agent="real-agent", epoch="real-epoch",
+                      operator_generation="op-generation", device_generation="dev-generation",
+                      device_hash="f"*64, profile="fixed-real-v1")
+        self.job = dict(request=dict(protocol_version=dict(major=0, minor=2),
+                        request_id="request", agent_id=self.c["agent"], job_id="job",
+                        deadline=self.now+20000,
+                        operation=dict(kind="terminal_open", payload=dict(
+                            profile_id="personal-shell", rows=24, cols=80, ttl_ms=30000))),
+                        lease=dict(lease_id="lease", fencing_token=1, expires_at=self.now+10000))
+        self.wire = json.dumps(self.job).encode().hex()
+
+    def pin(self):
+        c = dict(self.c, _namespace="namespace", _marker="marker",
+                 _peer_pid=456, _peer_identity="peer-start-and-executable")
+        with patch.object(s, "site_authority", return_value=c):
+            _, session, scope = s.allocate(self.db, c["actor"], self.wire, c).split()
+        b = s.parse_binding([c["actor"], session, scope, c["boot"], c["broker"], c["guardian"],
+                            str(self.now), str(self.tick), str(self.now+30000),
+                            str(self.tick+30000), self.wire])
+        return c, b
+
+    def test_exact_schema_bounds_and_legacy_separation(self):
+        s.validate_site_acceptance(self.c, self.now)
+        for change in (dict(port=8443), dict(ca_sha256="a"*64),
+                       dict(actor="actor-a"), dict(agent="device-a"),
+                       dict(epoch="invalid epoch"), dict(operator_generation=7),
+                       dict(device_generation=""), dict(device_hash="F"*64),
+                       dict(profile="synthetic"), dict(origin="http://reviewed.invalid"),
+                       dict(origin="https://reviewed.invalid/path"),
+                       dict(origin="https://u@reviewed.invalid"),
+                       dict(origin="https://reviewed.invalid:443"),
+                       dict(session_uid=1001), dict(agent_gid=True),
+                       dict(expires_at=self.now), dict(expires_at=self.now+120001)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                s.validate_site_acceptance(dict(self.c, **change), self.now)
+        s.acceptance_open(self.c["actor"], self.job, self.c)
+        with self.assertRaises(ValueError):
+            s.acceptance_open("caller-supplied", self.job, self.c)
+        with self.assertRaises(ValueError):
+            s.acceptance_open(self.c["actor"], self.job)
+        with self.assertRaises(ValueError):
+            s.acceptance_open(self.c["actor"], dict(request=dict(
+                self.job["request"], agent_id="other-agent")), self.c)
+
+    def test_marker_symlink_denied_even_if_target_exists(self):
+        target = s.RUN / "target"
+        target.write_text("{}")
+        (s.RUN / s.SITE_MARKER).symlink_to(target)
+        with self.assertRaises(OSError):
+            s.site_file(s.SITE_MARKER, 8192)
+
+    def test_conflicting_markers_and_invalid_site_never_fallback(self):
+        (s.RUN / s.SITE_MARKER).write_text("{}")
+        (s.RUN / "acceptance-v1.json").write_text("{}")
+        with patch.object(s.finite, "root_dir"), patch.object(s, "acceptance_file") as old:
+            with self.assertRaises(ValueError):
+                s.acceptance_peer(456, 1001, 1001)
+            old.assert_not_called()
+        (s.RUN / "acceptance-v1.json").unlink()
+        with patch.object(s.finite, "root_dir"), patch.object(s, "site_file", side_effect=ValueError), \
+                patch.object(s, "acceptance_file") as old:
+            with self.assertRaises(ValueError):
+                s.acceptance_peer(456, 1001, 1001)
+            old.assert_not_called()
+
+    def test_duplicate_json_and_evidence_substitution(self):
+        data = json.dumps(self.c).encode()
+        duplicate = data[:-1] + b', "epoch":"replacement"}'
+        with patch.object(s.finite, "root_dir"), patch.object(s, "site_file", return_value=(duplicate, (1,))):
+            with self.assertRaises(ValueError):
+                s.site_authority(456, 1001, 1001)
+        with patch.object(s.finite, "root_dir"), patch.object(s, "site_file",
+                side_effect=[(data, (1,)), (b"incorrect evidence", (2,))]), \
+                patch.object(s, "wall", return_value=self.now), patch.object(s, "local_id", return_value="boot"), \
+                patch.object(s, "generation", return_value=self.c["broker"]), \
+                patch.object(s.os, "getpid", return_value=123), \
+                patch.object(s, "guard_identity", return_value=self.c["guardian"]), \
+                patch.object(s, "ctl", return_value="321"), patch.object(s.os, "stat") as st:
+            st.return_value.st_ino = 42
+            with self.assertRaises(ValueError):
+                s.site_authority(456, 1001, 1001)
+
+    def test_pin_survives_restart_and_rejects_substitution(self):
+        c, b = self.pin()
+        client = unittest.mock.Mock(pw_uid=1001, pw_gid=1001)
+        with patch.object(s.pwd, "getpwnam", return_value=client), \
+                patch.object(s, "site_authority", return_value=c) as auth:
+            self.assertTrue(s.site_pin_check(self.db, b, peer_config=c))
+            self.assertTrue(s.acceptance_guard(b, self.db))
+            auth.assert_called_with(456, 1001, 1001, True)
+            dbpath = self.db.execute("PRAGMA database_list").fetchone()[2]
+            with s.contextlib.closing(s.open_production(dbpath)) as restarted:
+                self.assertTrue(s.site_pin_check(restarted, b))
+            for change in (dict(_marker="replacement", epoch="new-epoch"),
+                           dict(_marker="replacement", operator_generation="new-op"),
+                           dict(_marker="replacement", device_generation="new-dev"),
+                           dict(_peer_identity="restarted-pid"),
+                           dict(_namespace="other-namespace"),
+                           dict(expires_at=b["expires"]-1)):
+                auth.return_value = dict(c, **change)
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    s.site_pin_check(self.db, b)
+                self.assertFalse(s.acceptance_guard(b, self.db))
+            auth.return_value = c
+            with self.assertRaises(ValueError):
+                s.site_pin_check(self.db, b, peer_config=dict(c, _peer_pid=777))
+            auth.side_effect = FileNotFoundError
+            # A legacy marker cannot authorize the same session after removal.
+            (s.RUN / "acceptance-v1.json").write_text("{}")
+            with patch.object(s, "acceptance_file") as legacy:
+                self.assertFalse(s.acceptance_guard(b, self.db))
+                legacy.assert_not_called()
+
+    def test_guard_latches_on_revoked_local_marker_and_on_clock_rollback(self):
+        c, b = self.pin()
+        self.db.execute("UPDATE records SET binding=?, state='RUNNING' WHERE session=?",
+                        (b["binding"], b["session"]))
+        self.db.execute("INSERT INTO scope_meta(session,inode,guardian,mem,tasks,cpu,seq,seen,seen_wall,handoff) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (b["session"], 1, c["guardian"], 134217728, 16, 500, 1, self.tick, self.now, 1))
+        with patch.object(s.pwd, "getpwnam", return_value=unittest.mock.Mock(pw_uid=1001, pw_gid=1001)), \
+                patch.object(s, "site_authority", side_effect=FileNotFoundError), \
+                patch.object(s, "emergency_stop") as stop:
+            s.guardian_step(self.db, (self.now,self.tick), self.now,self.tick,
+                            lambda binding, _: s.acceptance_guard(binding,self.db), lambda *_: None)
+            stop.assert_called_once()
+            self.assertTrue(s.stopped_intent(b))
+        s.stop_record(b).unlink()
+        with patch.object(s, "emergency_stop") as stop:
+            s.guardian_step(self.db, (self.now+1,self.tick), self.now,self.tick,
+                            lambda *_: True, lambda *_: None)
+            stop.assert_called_once()
+            self.assertTrue(s.stopped_intent(b))
+
+    def test_missing_durable_pin_is_not_legacy(self):
+        _, b = self.pin()
+        self.db.execute("DELETE FROM site_acceptance_pins WHERE session=?", (b["session"],))
+        with self.assertRaises(ValueError):
+            s.site_pin_check(self.db, b)
+        self.assertFalse(s.acceptance_guard(b, self.db))
+
+    def test_guard_independently_reads_marker_and_evidence_identity(self):
+        evidence = b"reviewed sanitized evidence"
+        c = dict(self.c, evidence_sha256=s.hashlib.sha256(evidence).hexdigest())
+        data = json.dumps(c).encode()
+        with patch.object(s.finite, "root_dir"), \
+                patch.object(s, "wall", return_value=self.now), \
+                patch.object(s, "local_id", return_value="boot"), \
+                patch.object(s, "generation", return_value=c["broker"]), \
+                patch.dict(s.os.environ, {"INVOCATION_ID": c["guardian"]}), \
+                patch.object(s.os, "getpid", return_value=321), \
+                patch.object(s, "ctl", return_value="123"), \
+                patch.object(s.os, "stat") as st, \
+                patch.object(s, "site_peer_identity", return_value="peer") as peer, \
+                patch.object(s, "site_file") as files:
+            st.return_value.st_ino = 42
+            def values(marker_stamp):
+                return [(data, marker_stamp), (evidence, (2,)),
+                        (data, marker_stamp), (evidence, (2,))]
+            files.side_effect = values((1,))
+            first = s.site_authority(456, 1001, 1001, guardian=True)
+            peer.assert_called_with(first, 456, 1001, 1001, 321)
+            files.side_effect = values((3,))
+            changed = s.site_authority(456, 1001, 1001, guardian=True)
+            self.assertNotEqual(first["_marker"], changed["_marker"])
+            self.assertEqual(first["_namespace"], changed["_namespace"])
+            files.side_effect = [(data, (1,)), (evidence, (2,)),
+                                 (data, (3,))]
+            with self.assertRaises(ValueError):
+                s.site_authority(456, 1001, 1001, guardian=True)
+
+    def test_cleanup_dispatch_does_not_consult_site_authority(self):
+        _, b = self.pin()
+        backend = s.Backend(self.db, installed=True)
+        with patch.object(s, "site_authority", side_effect=FileNotFoundError), \
+                patch.object(backend, "stop", return_value=("UNKNOWN", [])) as stop:
+            # Unknown or missing stop proof stays unknown; no synthetic success.
+            self.assertEqual(backend.dispatch(["STOP"] + b["binding"].split(" ")), ("UNKNOWN", []))
+            stop.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

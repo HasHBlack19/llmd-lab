@@ -4,7 +4,7 @@ use crate::{
     admin::session_policy::{OrdinaryConfig, OrdinaryLifetime, OrdinaryPolicy},
     fixture_runtime::{actor, agent, private_root, RandomIds, WallClock},
     local::{DecisionAudit, DecisionEvent, LocalPolicy, PolicyConfig},
-    personal_runtime::SessionAcceptance,
+    personal_runtime::{SessionAcceptance, SiteAcceptance},
 };
 use llmd_agent::{
     scheduler::{
@@ -24,7 +24,7 @@ use llmd_process::{
     v2::{OwnedIo, Profile, Spec},
     Limits,
 };
-use llmd_protocol::{v2 as w, ErrorCode as E, RequestId, Result};
+use llmd_protocol::{v2 as w, AgentId, ErrorCode as E, RequestId, Result};
 use llmd_security::Control;
 use llmd_store::v2::SqliteStoreV2;
 use llmd_terminal::linux_pty::{
@@ -186,7 +186,7 @@ pub struct SystemRoute<'a> {
     binding: Mutex<Option<SessionBinding>>,
     ipc: SessionIpc,
     policy: &'a LocalPolicy<'a>,
-    acceptance: &'a SessionAcceptance,
+    acceptance: &'a ActiveAcceptance,
 }
 
 impl SystemRoute<'_> {
@@ -214,6 +214,7 @@ impl HeartbeatFeed for SystemRoute<'_> {
         started: &SessionObservation,
         finished: &SessionObservation,
     ) -> Result<()> {
+        self.acceptance.current()?;
         self.feed.accepted(actor, receipt, started, finished)?;
         let binding = self.binding.lock().map_err(|_| E::Unavailable)?;
         if let Some(b) = binding.as_ref() {
@@ -255,7 +256,10 @@ impl SessionRoute for SystemRoute<'_> {
         intent: &'a AuthorizedIntent<'_>,
         binding: &'a SessionBinding,
     ) -> BoxFuture<'a, ()> {
-        self.route.launch(intent, binding)
+        Box::pin(async move {
+            self.acceptance.current()?;
+            self.route.launch(intent, binding).await
+        })
     }
 
     fn durable_handoff<'a>(&'a self, binding: &'a SessionBinding) -> BoxFuture<'a, ()> {
@@ -338,8 +342,8 @@ fn validate_acceptance_read(result: &w::OperationResult) -> Result<()> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).map_err(|_| E::UnknownOutcome.into()))
         .collect::<Result<Vec<_>>>()?;
-    if !bytes.windows(8).any(|w| w == b"LLMD_OK\n")
-        && !bytes.windows(9).any(|w| w == b"LLMD_OK\r\n")
+    if !bytes.split_inclusive(|b| *b == b'\n').any(|line|
+        line == b"LLMD_OK\n" || line == b"LLMD_OK\r\n")
     {
         return Err(E::UnknownOutcome.into());
     }
@@ -401,13 +405,14 @@ pub fn run_mcp_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
 enum AcceptanceMode {
     A03,
     Mcp,
+    Site,
 }
 
 impl AcceptanceMode {
     fn expected(self) -> u16 {
         match self {
             Self::A03 => 10,
-            Self::Mcp => 5,
+            Self::Mcp | Self::Site => 5,
         }
     }
 }
@@ -421,26 +426,78 @@ fn fixed_open() -> Result<w::Operation> {
     })
 }
 
+enum ActiveAcceptance {
+    Loopback(SessionAcceptance),
+    Site(SiteAcceptance),
+}
+macro_rules! common_field {
+    ($name:ident, $ty:ty) => {
+        fn $name(&self) -> $ty {
+            match self {
+                Self::Loopback(c) => c.$name.clone(),
+                Self::Site(c) => c.marker.$name.clone(),
+            }
+        }
+    }
+}
+impl ActiveAcceptance {
+    common_field!(broker_pid, u32);
+    common_field!(boot, String);
+    common_field!(broker, String);
+    common_field!(guardian, String);
+    common_field!(agent_uid, u32);
+    common_field!(session_uid, u32);
+    common_field!(operator_uid, u32);
+    common_field!(expires_at, u64);
+    fn current(&self) -> Result<()> {
+        match self {
+            Self::Loopback(c) => c.current(),
+            Self::Site(c) => c.current(),
+        }
+    }
+    fn identities(&self) -> Result<(RequestId, AgentId)> {
+        match self {
+            Self::Loopback(_) => Ok((actor(), agent())),
+            Self::Site(c) => Ok((RequestId::new(c.marker.actor.as_str())?,
+                                 AgentId::new(c.marker.agent.as_str())?)),
+        }
+    }
+}
+
+pub fn run_site_acceptance(root: &Path, reviewed_sha: &str, config: &Path) -> Result<u16> {
+    let (acceptance, credentials) = SiteAcceptance::load(reviewed_sha, config)?;
+    run_active(root, ActiveAcceptance::Site(acceptance), AcceptanceMode::Site, Some(credentials))
+}
+
 fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<u16> {
-    let acceptance = SessionAcceptance::load(reviewed_sha)?;
-    let ipc = SessionIpc::reviewed(acceptance.broker_pid)?;
+    if mode == AcceptanceMode::Site { return Err(E::Forbidden.into()); }
+    run_active(root, ActiveAcceptance::Loopback(SessionAcceptance::load(reviewed_sha)?), mode, None)
+}
+
+fn run_active(root: &Path, acceptance: ActiveAcceptance, mode: AcceptanceMode,
+              credentials: Option<Credentials>) -> Result<u16> {
+    let (actor_id, agent_id) = acceptance.identities()?;
+    let ordered = mode != AcceptanceMode::A03;
+    let ipc = SessionIpc::reviewed(acceptance.broker_pid())?;
     let (boot, broker) = ipc.identity()?;
-    if boot.as_str() != acceptance.boot || broker.as_str() != acceptance.broker {
+    if boot.as_str() != acceptance.boot() || broker.as_str() != acceptance.broker() {
         return Err(E::Forbidden.into());
     }
     let root = private_root(root)?;
     let clock = Arc::new(WallClock);
-    for name in [
-        "session-real.sqlite",
-        "session-real.sqlite-journal",
-        "session-real.sqlite-wal",
-        "session-real.sqlite-shm",
-    ] {
+    let db = if mode == AcceptanceMode::Site { "session-site.sqlite" } else { "session-real.sqlite" };
+    if mode == AcceptanceMode::Site {
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(root.join("site-attempted")).map_err(|_| E::Conflict)?
+            .sync_all().map_err(|_| E::Unavailable)?;
+        fs::File::open(&root).and_then(|dir| dir.sync_all()).map_err(|_| E::Unavailable)?;
+    }
+    for name in [db.to_string(), format!("{db}-journal"), format!("{db}-wal"), format!("{db}-shm")] {
         match fs::symlink_metadata(root.join(name)) {
-            Ok(_) if mode == AcceptanceMode::Mcp => return Err(E::Conflict.into()),
+            Ok(_) if ordered => return Err(E::Conflict.into()),
             Ok(m)
                 if m.is_file()
-                    && m.uid() == acceptance.agent_uid
+                    && m.uid() == acceptance.agent_uid()
                     && m.nlink() == 1
                     && m.mode() & 0o077 == 0 => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -450,18 +507,24 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
     // A new MCP trial must never replay an uncertain previous trial. Preserve
     // its database for independent review. create_new also rejects concurrent
     // launches sharing this private state directory.
-    if mode == AcceptanceMode::Mcp {
+    if ordered {
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(root.join("session-real.sqlite"))
+            .open(root.join(db))
             .map_err(|_| E::Conflict)?;
     }
-    let store = SqliteStoreV2::open(root.join("session-real.sqlite"), agent(), clock.clone())?;
-    let transport = HttpsTransport::new_tls_fixture(
+    let store = SqliteStoreV2::open(root.join(db), agent_id.clone(), clock.clone())?;
+    let transport = match (&acceptance, credentials) {
+        (ActiveAcceptance::Site(c), Some(credentials)) =>
+            HttpsTransport::new_site_v2(&c.marker.origin, agent_id.clone(), credentials,
+                clock.clone(), llmd_transport::Limits {
+                    connect_ms: 1000, read_ms: 2000, total_ms: 3000, heartbeat_attempts: 1,
+                })?,
+        (ActiveAcceptance::Loopback(acceptance), None) => HttpsTransport::new_tls_fixture(
         &format!("https://127.0.0.1:{}", acceptance.port),
-        agent(),
+        agent_id.clone(),
         Credentials::new(None, "llmd-test-a")?,
         clock.clone(),
         llmd_transport::Limits {
@@ -471,53 +534,50 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
             heartbeat_attempts: 1,
         },
         &acceptance.ca()?,
-    )?;
+    )?,
+        _ => return Err(E::Forbidden.into()),
+    };
     let control = Control::enabled_for_offline();
     let env = Heartbeats::new(
-        actor(),
-        agent(),
+        actor_id.clone(),
+        agent_id.clone(),
         boot,
         broker,
-        RequestId::new(acceptance.guardian.as_str())?,
+        RequestId::new(acceptance.guardian().as_str())?,
         (clock.as_ref(), &store),
         control.clone(),
     );
     let ordinary = OrdinaryPolicy::new(
         OrdinaryConfig {
-            actor: actor(),
-            agent: agent(),
+            actor: actor_id.clone(),
+            agent: agent_id.clone(),
             generation: env.generation.clone(),
             boot: env.boot.clone(),
             broker: env.broker.clone(),
-            ordinary_uid: acceptance.session_uid,
-            operator_uid: acceptance.operator_uid,
-            agent_uid: acceptance.agent_uid,
+            ordinary_uid: acceptance.session_uid(),
+            operator_uid: acceptance.operator_uid(),
+            agent_uid: acceptance.agent_uid(),
             lifetime: OrdinaryLifetime::Bounded {
-                expires_at: acceptance.expires_at,
+                expires_at: acceptance.expires_at(),
                 max_ttl_ms: 30_000,
             },
         },
         &env,
     )?;
-    let policy = LocalPolicy::new(
-        PolicyConfig {
-            actor: actor(),
-            agent: agent(),
-            server_port: acceptance.port,
-            expires_at: acceptance.expires_at,
-            max_jobs: mode.expected(),
-            operations: vec![fixed_open()?],
-        },
-        &agent(),
-        acceptance.port,
-        clock.as_ref(),
-        &Audit,
-        control.clone(),
-    )?;
-    let policy = if mode == AcceptanceMode::Mcp {
-        policy.with_ordered_acceptance()?
-    } else {
-        policy
+    let policy = match &acceptance {
+        ActiveAcceptance::Site(c) => LocalPolicy::new_site(c, &agent_id, fixed_open()?,
+            clock.as_ref(), &Audit, control.clone())?,
+        ActiveAcceptance::Loopback(c) => {
+            let policy = LocalPolicy::new(
+                PolicyConfig {
+                    actor: actor_id.clone(), agent: agent_id.clone(), server_port: c.port,
+                    expires_at: c.expires_at, max_jobs: mode.expected(),
+                    operations: vec![fixed_open()?],
+                },
+                &agent_id, c.port, clock.as_ref(), &Audit, control.clone(),
+            )?;
+            if ordered { policy.with_ordered_acceptance()? } else { policy }
+        }
     };
     let watchdog = SessionProvider::explicit(ipc);
     let route = SystemRoute {
@@ -538,7 +598,7 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
         acceptance: &acceptance,
     };
     let ids = RandomIds;
-    let receipts = OpeningReceipts::new(&transport, &store, clock.as_ref(), &ids, actor(), agent());
+    let receipts = OpeningReceipts::new(&transport, &store, clock.as_ref(), &ids, actor_id.clone(), agent_id.clone());
     let mut scheduler = Scheduler::new(
         Dependencies {
             transport: &transport,
@@ -547,8 +607,8 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
             clock: clock.as_ref(),
             ids: &ids,
         },
-        agent(),
-        actor(),
+        agent_id.clone(),
+        actor_id.clone(),
         control.clone(),
     )
     .with_sessions(
@@ -593,7 +653,7 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
                 match tokio::time::timeout_at(end, scheduler.tick()).await {
                     Ok(Ok(Tick::Completed)) => {
                         count += 1;
-                        if mode == AcceptanceMode::Mcp {
+                        if ordered {
                             policy.confirm_ordered_completion(usize::from(count))?;
                         }
                     }
@@ -607,16 +667,16 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            if mode == AcceptanceMode::Mcp {
+            if ordered {
                 acceptance.current()?;
                 control.check()?;
                 if route.binding.lock().map_err(|_| E::Unavailable)?.is_some() {
                     return Err(E::UnknownOutcome.into());
                 }
             }
-            if !store.claim_ready(actor(), agent()).await?
+            if !store.claim_ready(actor_id.clone(), agent_id.clone()).await?
                 || !store.pending_mutations(1).await?.is_empty()
-                || !store.recover(&agent()).await?.is_empty()
+                || !store.recover(&agent_id).await?.is_empty()
             {
                 return Err(E::UnknownOutcome.into());
             }
@@ -627,7 +687,7 @@ fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<
         if result.is_err() || !matches!(&worker_result, Ok(Ok(()))) {
             control.disable();
             let cleanup = runtime.block_on(scheduler.shutdown_sessions());
-            if mode == AcceptanceMode::Mcp && cleanup.is_err() {
+            if ordered && cleanup.is_err() {
                 eprintln!("MCP acceptance cleanup uncertain; independent stop proof required");
                 return Err(E::UnknownOutcome.into());
             }
@@ -671,6 +731,7 @@ mod tests {
             "4c4c4d44",
             "4c4c4d445f4f4b",
             "4c4c4d445f4f4b0d",
+            "584c4c4d445f4f4b0a",
             "4C4c4d445f4f4b0a",
             "4c4c4d445f4f4b0a0",
             "zz",
@@ -800,6 +861,8 @@ mod tests {
         assert!(policy.authorize(&actor(), &open).is_err());
         assert!(policy.confirm_ordered_completion(6).is_err());
         assert_eq!(AcceptanceMode::A03.expected(), 10);
+        assert_eq!(AcceptanceMode::Site.expected(), 5);
+        assert!(run_site_acceptance(Path::new("/nonexistent"), "not-a-sha", Path::new("/no-config")).is_err());
         assert!(run_mcp_acceptance(Path::new("/nonexistent"), "not-a-sha").is_err());
     }
 

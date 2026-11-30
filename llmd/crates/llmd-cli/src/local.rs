@@ -158,6 +158,39 @@ impl<'a> LocalPolicy<'a> {
         })
     }
 
+    /// Hosted policy derives authority only from the protected real marker.
+    /// The caller must construct the exact WebPKI Site transport first.
+    pub(crate) fn new_site(
+        acceptance: &crate::personal_runtime::SiteAcceptance,
+        verified_agent: &AgentId,
+        operation: w::Operation,
+        clock: &'a dyn Clock,
+        audit: &'a dyn DecisionAudit,
+        control: Control,
+    ) -> Result<Self> {
+        acceptance.current()?;
+        let c = &acceptance.marker;
+        let actor = RequestId::new(c.actor.as_str())?;
+        let agent = AgentId::new(c.agent.as_str())?;
+        operation.validate()?;
+        if &agent != verified_agent || c.expires_at > w::MAX_SAFE
+            || clock.now() >= c.expires_at
+            || !matches!(&operation, w::Operation::TerminalOpen {
+                profile_id, rows: 24, cols: 80, ttl_ms: 30_000
+            } if profile_id.as_str() == "personal-shell")
+        {
+            return Err(E::Forbidden.into());
+        }
+        Self {
+            actor, agent, expires_at: c.expires_at, max_jobs: 5, live: None,
+            state: Mutex::new(State {
+                operations: vec![operation], seen: Vec::new(),
+                ordered_confirmed: None, revoked: false,
+            }),
+            clock, audit, control,
+        }.with_ordered_acceptance()
+    }
+
     /// Trusted one-session acceptance only. The scheduler must positively
     /// complete each tick before the next exact operation may be authorized.
     pub(crate) fn with_ordered_acceptance(mut self) -> Result<Self> {
