@@ -2,9 +2,9 @@ name: LLMD public client tests and release
 on:
   push:
     branches: [main]
-    paths: ['llmd/Cargo.toml', 'llmd/Cargo.lock', 'llmd/crates/**/*.rs', 'llmd/crates/**/Cargo.toml', 'llmd/tests/**', 'llmd/benchmarks/**', '.github/workflows/ci.yml']
+    paths: ['llmd/**', '.github/workflows/ci.yml']
   pull_request:
-    paths: ['llmd/Cargo.toml', 'llmd/Cargo.lock', 'llmd/crates/**/*.rs', 'llmd/crates/**/Cargo.toml', 'llmd/tests/**', 'llmd/benchmarks/**', '.github/workflows/ci.yml']
+    paths: ['llmd/**', '.github/workflows/ci.yml']
   workflow_dispatch:
 permissions:
   contents: read
