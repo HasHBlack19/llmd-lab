@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {Cloud,FixtureAuth} from "../src/cloud.ts";
 import {MemoryStore,FIXTURE_PROFILE,MAX_RECEIPTS,RESERVE,type SnapshotStore} from "../src/queue.ts";
-import {VERSION,encode,operation,result,matches,type Route} from "../src/wire.ts";
+import {VERSION,encode,operation,result,matches,bytes,request,reply,receipt,budget,type Event,type Route} from "../src/wire.ts";
 import {D1SnapshotStore,RetainedD1SnapshotStore,type RetainedDatabase,type D1Database} from "../src/d1.ts";
 import {performance} from "node:perf_hooks";
 import {DatabaseSync} from "node:sqlite";
@@ -102,6 +102,60 @@ test("S2 reserved close and fresh authenticated generation",async()=>{
   g.auth.register("replacement",{actor:"actor",agent:"agent",role:"device"});
   assert.deepEqual((await g.send("claim",{limit:1},undefined,"replacement")).body.payload.jobs,[]);
   assert.equal((await g.claim()).length,1);
+});
+test("S6 close enqueue discharges its own bytes at the exact snapshot boundary",async()=>{
+  const h=harness();
+  // Start with valid committed history and a current authenticated session.
+  await h.queue("pad",{kind:"ping"});await h.hb();
+  const [pad]=await h.claim();assert.equal((await h.running("pad",pad.lease)).status,200);
+  assert.equal((await h.complete("pad",pad.lease,{kind:"pong"})).status,200);
+  await h.open();
+  const p=h.auth.get("op")!,cap=await h.cloud.queue.capacity(p);
+  const {rev,data}=await h.store.read("agent"),j=data.jobs.find(j=>j.request.job_id==="pad")!;
+  const target=cap.snapshot_limit-cap.reserved_bytes;
+  // Seed a boundary snapshot with conforming historical output events and
+  // exact receipts, as if received before the ping completion. This avoids
+  // thousands of CAS calls; all tested close transitions use real Queue APIs.
+  const at=data.receipts.findIndex(x=>x.rec.original.payload.route==="complete");
+  assert.ok(at>=0);
+  let seq=1,insert=at;
+  while(target-bytes(JSON.stringify(data))>1){
+    ++seq;assert.ok(seq<=64);
+    const event:Event={job_id:"pad",lease:pad.lease,seq,timestamp:1000,body:{kind:"output",payload:{seq,stream:"stdout",text:"",truncated:false}}};
+    j.events.push(event);j.streams.stdout=seq;
+    const make=()=>{
+      const r=request({protocol_version:VERSION,request_id:"historical-output-"+seq,agent_id:"agent",deadline:61000,payload:event},"events");
+      const a=reply(r,{accepted:true}),rec=receipt("events",r,a);budget(r,a,rec);
+      return {actor:"actor",rec};
+    };
+    data.receipts.splice(insert,0,make());
+    const left=target-bytes(JSON.stringify(data));
+    assert.ok(left>=0);
+    // Leave adequate space for another event header when nearing the end.
+    const length=left>32768?Math.min(15000,Math.floor((left-2048)/2)):Math.floor(left/2);
+    assert.ok(length>0&&length<=16384);
+    if(event.body.kind!=="output")throw Error("test event shape");
+    event.body.payload.text="x".repeat(length);
+    data.receipts[insert++]=make();
+  }
+  assert.equal(await h.store.cas("agent",rev,data),true);
+  const full=await h.cloud.queue.capacity(p);
+  assert.ok(full.unreserved_bytes<=1);assert.equal(full.reserve_deficit,false);
+  const before=await h.store.read("agent");
+  await assert.rejects(h.queue("unreserved",{kind:"ping"}));
+  assert.deepEqual(await h.store.read("agent"),before);
+  // Max-length valid job ID. Enqueue must consume its already reserved bytes,
+  // rather than be rejected by a global reserve that never shrinks.
+  const close="c".repeat(60);
+  await h.queue(close,{kind:"terminal_close",payload:{session_id:"sess"}});
+  const queued=await h.cloud.queue.capacity(p);
+  assert.equal(queued.reserved_bytes,full.reserved_bytes-4096);
+  assert.equal(queued.reserve_deficit,false);
+  assert.equal((await h.hb()).status,200);
+  const [claimed]=await h.claim();assert.equal(claimed.request.job_id,close);
+  assert.equal((await h.running(close,claimed.lease)).status,200);
+  assert.equal((await h.complete(close,claimed.lease,{kind:"terminal_closed",payload:{session_id:"sess",state:"stopped_verified"}})).status,200);
+  const end=await h.cloud.queue.capacity(p);assert.equal(end.reserve_deficit,false);assert.equal(end.reserved_receipts,0);
 });
 function sqlite(db:DatabaseSync):D1Database{
   return {prepare(sql:string){

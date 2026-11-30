@@ -780,3 +780,101 @@ async fn v2_rejection_requires_typed_correlated_body() {
     }
     assert_eq!(mock.await.unwrap().len(), 6);
 }
+
+#[tokio::test]
+async fn site_v2_dual_headers_and_no_redirect() {
+    use llmd_agent::v2::TransportV2;
+    use llmd_protocol::v2 as w;
+    let (origin, mock) = server(vec![
+        ok(&v2_response(json!({"jobs": []}))),
+        Reply::Bytes(http(
+            "307 Temporary Redirect",
+            "Location: /must-not-follow\r\n",
+            b"",
+        )),
+    ])
+    .await;
+    // Private test-only switch exercises the same send path on loopback.
+    let mut t = transport(&origin);
+    t.v2_site = true;
+    t.claim_v2(v2_request(w::Claim { limit: 1 })).await.unwrap();
+    assert_eq!(
+        t.claim_v2(v2_request(w::Claim { limit: 1 }))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::UnknownOutcome
+    );
+    assert_eq!(
+        t.heartbeat(heartbeat()).await.unwrap_err().code,
+        ErrorCode::Forbidden
+    );
+    for seen in mock.await.unwrap() {
+        let header = seen.header.to_ascii_lowercase();
+        assert!(header.contains("\r\nauthorization: bearer synthetic-device\r\n"));
+        assert!(header.contains("\r\noai-sites-authorization: synthetic-platform\r\n"));
+        assert_eq!(
+            seen.header.lines().next().unwrap(),
+            "POST /v2/agent/claim HTTP/1.1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn site_v2_exact_origin_and_default_deny() {
+    use llmd_agent::v2::TransportV2;
+    use llmd_protocol::v2 as w;
+    for origin in [
+        "http://llmd-test.synthetic-ci-lab.invalid",
+        "https://llmd-test.synthetic-ci-lab.invalid:444",
+        "https://llmd-test.synthetic-ci-lab.invalid.evil.invalid",
+        "https://llmd-test.synthetic-ci-lab.invalid/a/..",
+        "https://llmd-test.synthetic-ci-lab.invalid/?x",
+        "https://llmd-test.synthetic-ci-lab.invalid/#x",
+        "https://user@llmd-test.synthetic-ci-lab.invalid",
+    ] {
+        assert!(HttpsTransport::new_site_v2(
+            origin,
+            agent(),
+            credentials(),
+            Arc::new(FixedClock),
+            limits()
+        )
+        .is_err());
+    }
+    assert!(HttpsTransport::new_site_v2(
+        SITE_ORIGIN,
+        agent(),
+        Credentials::new(None, "synthetic-device").unwrap(),
+        Arc::new(FixedClock),
+        limits()
+    )
+    .is_err());
+    assert!(Credentials::new(Some("Bearer synthetic-device"), "synthetic-device").is_err());
+    let site = HttpsTransport::new_site_v2(
+        SITE_ORIGIN,
+        agent(),
+        credentials(),
+        Arc::new(FixedClock),
+        limits(),
+    )
+    .unwrap();
+    assert!(site.v2_site);
+    assert!(!site.v2_fixture);
+    let default = HttpsTransport::new(
+        SITE_ORIGIN,
+        agent(),
+        credentials(),
+        Arc::new(FixedClock),
+        limits(),
+    )
+    .unwrap();
+    assert_eq!(
+        default
+            .claim_v2(v2_request(w::Claim { limit: 1 }))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+}

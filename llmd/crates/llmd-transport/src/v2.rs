@@ -1,4 +1,4 @@
-//! v0.2 routes; only explicit local TLS fixtures are admitted at G1.
+//! v0.2 routes; explicit TLS fixtures or the fixed private Site opt-in.
 use super::*;
 use llmd_agent::v2::TransportV2;
 use llmd_protocol::v2::{self as w, Wire};
@@ -10,7 +10,7 @@ impl HttpsTransport {
         request: &w::DeviceRequest<T>,
     ) -> Result<w::DeviceResponse<U>> {
         request.validate_at(self.now())?;
-        if request.agent_id != self.agent || !self.v2_fixture {
+        if request.agent_id != self.agent || !(self.v2_fixture || self.v2_site) {
             return Err(ErrorCode::Forbidden.into());
         }
         let body = w::encode(request)?;
@@ -53,18 +53,18 @@ impl HttpsTransport {
                 ErrorCode::Unavailable
             })
         };
-        let mut response = self
+        let mut req = self
             .client
             .post(url)
             .timeout(budget)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
             .header(ACCEPT_ENCODING, "identity")
-            .header(AUTHORIZATION, self.credentials.device.clone())
-            .body(body.to_vec())
-            .send()
-            .await
-            .map_err(net)?;
+            .header(AUTHORIZATION, self.credentials.device.clone());
+        if let Some(platform) = self.credentials.platform.as_ref().filter(|_| self.v2_site) {
+            req = req.header(PLATFORM_HEADER, platform.clone());
+        }
+        let mut response = req.body(body.to_vec()).send().await.map_err(net)?;
         let status = response.status().as_u16();
         let h = response.headers();
         let json = h

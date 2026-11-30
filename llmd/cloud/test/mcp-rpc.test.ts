@@ -128,3 +128,31 @@ test("SQLite commit-time operator and device generation fence rejects pre-CAS re
     }finally{store.close();rmSync(dir,{recursive:true,force:true});}
   }
 });
+
+test("S6 queued claim cannot commit after either authoritative generation is revoked",async()=>{
+  for(const role of ["operator","device"] as const){
+    const dir=mkdtempSync(join(tmpdir(),"llmd-claim-fence-"));
+    class Interleave extends LocalAuthority{
+      armed=false;
+      override async casFenced(agent:string,rev:number,next:Snapshot,authority:{operator:string,device:string}){
+        if(this.armed){this.armed=false;this.revoke(role);}
+        return super.casFenced(agent,rev,next,authority);
+      }
+    }
+    const store=new Interleave(join(dir,"state.db"));
+    try{
+      store.register("operator");store.register("device");
+      const cloud=new Cloud(store,store,()=>1000,false,false,store);
+      const device=(route:Route,request_id:string,payload:unknown)=>cloud.device("POST","/v2/agent/"+route,DEVICE_TOKEN,encode({protocol_version:VERSION,request_id,agent_id:"device-a",deadline:31000,payload}));
+      assert.equal((await device("heartbeat","hb",{capabilities:["terminal_open","terminal_close"],accepting:true})).status,200);
+      await cloud.mcp(OPERATOR_TOKEN,encode({name:"llmd.terminal_open",args:{agent_id:"device-a",job_id:"open",request_id:"req",deadline:31000,profile_id:"personal-shell",rows:24,cols:80,ttl_ms:30000}}));
+      const before=await store.read("device-a");
+      assert.equal(before.data.jobs[0].state,"queued");
+      store.armed=true;
+      assert.equal((await device("claim","claim",{limit:1})).status,401);
+      assert.deepEqual(await store.read("device-a"),before);
+      assert.equal((await device("claim","claim",{limit:1})).status,401);
+      assert.deepEqual(await store.read("device-a"),before);
+    }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+  }
+});

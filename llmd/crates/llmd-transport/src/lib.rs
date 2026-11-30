@@ -17,6 +17,7 @@ const HEARTBEAT: &str = "/v1/agent/heartbeat";
 const CLAIM: &str = "/v1/agent/claim";
 const EVENTS: &str = "/v1/agent/events";
 const COMPLETE: &str = "/v1/agent/complete";
+const SITE_ORIGIN: &str = "https://llmd-test.synthetic-ci-lab.invalid";
 const PLATFORM_HEADER: &str = "oai-sites-authorization";
 
 /// Explicit local configuration; not deserialized from a job.
@@ -102,6 +103,7 @@ pub struct HttpsTransport {
     clock: Arc<dyn Clock>,
     limits: Limits,
     v2_fixture: bool,
+    v2_site: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,29 @@ impl HttpsTransport {
         limits: Limits,
     ) -> Result<Self> {
         Self::build(origin, agent, credentials, clock, limits, false, None)
+    }
+
+    /// Explicit S9 private Site v2 route. No custom trust or remote origin.
+    pub fn new_site_v2(
+        origin: &str,
+        agent: AgentId,
+        credentials: Credentials,
+        clock: Arc<dyn Clock>,
+        limits: Limits,
+    ) -> Result<Self> {
+        if !matches!(
+            origin,
+            SITE_ORIGIN
+                | "https://llmd-test.synthetic-ci-lab.invalid/"
+                | "https://llmd-test.synthetic-ci-lab.invalid:443"
+                | "https://llmd-test.synthetic-ci-lab.invalid:443/"
+        ) || credentials.platform.is_none()
+        {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
+        let mut transport = Self::build(origin, agent, credentials, clock, limits, false, None)?;
+        transport.v2_site = true;
+        Ok(transport)
     }
 
     /// Opt-in local TLS fixture transport; never accepts a platform credential.
@@ -243,6 +268,7 @@ impl HttpsTransport {
             clock,
             limits,
             v2_fixture: fixture_mode || fixture_http,
+            v2_site: false,
         })
     }
 
@@ -251,6 +277,9 @@ impl HttpsTransport {
     }
 
     fn preflight<T>(&self, request: &DeviceRequest<T>) -> Result<()> {
+        if self.v2_site {
+            return Err(ErrorCode::Forbidden.into());
+        }
         request.validate_header(self.now())?;
         if request.agent_id != self.agent {
             return Err(ErrorCode::Forbidden.into());

@@ -1,5 +1,5 @@
 
-import { randomUUID } from "node:crypto";
+const randomUUID=()=>globalThis.crypto.randomUUID();
 import { type JobRequest,type Lease,type State,type Event,type Completion,type Renew,type Reconcile,type ReceiptQuery,type DeviceRequest,type DeviceResponse,type MutationRoute,type Receipt,type Route,type Capabilities, VERSION, fail, uint, id, jobRequest, same, scope, reply, receipt,budget,encode,matches,bytes,isTerminal,dataHex,type Code } from "./wire.ts";
 export const MAX_RECEIPTS=2048, MAX_JOBS=256, MAX_EVENTS=64, MAX_SNAPSHOT_BYTES=1536*1024, RESERVE=32, LEASE_MS=30000;
 // Bounds on snapshot growth for one first completion and one first reconciliation.
@@ -58,10 +58,10 @@ function fixedAdmission(s:Snapshot,op:JobRequest["operation"]):boolean{
   return fixedShape(op)&&s.jobs.length<fixedKinds.length&&op.kind===fixedKinds[s.jobs.length]&&s.jobs.every((j,i)=>j.request.operation.kind===fixedKinds[i]&&j.state==="succeeded"&&j.completion?.body.status==="succeeded");
 }
 const live=(s:Snapshot)=>s.session?.state==="opening"||s.session?.state==="receipt_committed";
-const CLOSE_SLOTS=4,CLOSE_BYTES=100*1024,CLOSE_HEARTBEAT_BYTES=4096;
-export type Snapshot={owner:string|null,lastNow:number,fence:number,hb:{at:number,p:Capabilities,epoch:string,deviceGeneration?:string}|null,jobs:Job[],receipts:Stored[],session?:Session,realAuthority?:Authority};
+const CLOSE_SLOTS=4,CLOSE_BYTES=100*1024,CLOSE_ENQUEUE_BYTES=4096,CLOSE_HEARTBEAT_BYTES=4096;
+export type Snapshot={owner:string|null,lastNow:number,fence:number,hb:{at:number,p:Capabilities,epoch:string,deviceGeneration?:string}|null,jobs:Job[],receipts:Stored[],session?:Session,realAuthority?:Authority;siteEpoch?:string};
 export const empty=():Snapshot=>({owner:null,lastNow:0,fence:0,hb:null,jobs:[],receipts:[]});
-export interface SnapshotStore{readonly retainedCapacity?:true;read(agent:string):Promise<{rev:number,data:Snapshot}>;cas(agent:string,rev:number,next:Snapshot):Promise<boolean>;}
+export interface SnapshotStore{readonly retainedCapacity?:true;readonly syntheticEpoch?:string;read(agent:string):Promise<{rev:number,data:Snapshot}>;cas(agent:string,rev:number,next:Snapshot):Promise<boolean>;}
 export class MemoryStore implements SnapshotStore{
   private rows=new Map<string,{rev:number,data:Snapshot}>();
   async read(a:string){return structuredClone(this.rows.get(a)??{rev:0,data:empty()});}
@@ -77,8 +77,16 @@ function obligations(s:Snapshot){
   const closing=s.jobs.find(j=>active(j)&&j.request.operation.kind==="terminal_close");
   const extra=live(s)?(closing?(closing.state==="leased"?1:0):CLOSE_SLOTS):0;
   const heartbeat=live(s)&&!closing&&!s.session?.closeHeartbeatUsed?1:0;
+  // The existing 100 KiB close allowance includes the first enqueue itself.
+  // Discharge that portion only while the exact close is durably queued.
+  // A close request has four bounded ASCII IDs, a bounded deadline, fixed
+  // operation shape and empty job metadata (<4096 bytes including row growth).
+  // Claim still retains 96 KiB, exceeding completion/reconciliation + event
+  // obligations and the bounded claim receipt. No global quota increase.
+  const queuedClose=live(s)&&s.jobs.some(j=>j.state==="queued"&&j.request.operation.kind==="terminal_close");
+  const closeBytes=extra===CLOSE_SLOTS?CLOSE_BYTES-(queuedClose?CLOSE_ENQUEUE_BYTES:0):extra*4096;
   return {completions,reconciliations,slots:completions+reconciliations+extra+heartbeat,
-    bytes:completions*COMPLETE_BYTES+reconciliations*RECONCILE_BYTES+(extra===CLOSE_SLOTS?CLOSE_BYTES:extra*4096)+heartbeat*CLOSE_HEARTBEAT_BYTES};
+    bytes:completions*COMPLETE_BYTES+reconciliations*RECONCILE_BYTES+closeBytes+heartbeat*CLOSE_HEARTBEAT_BYTES};
 }
 function capacityOf(s:Snapshot,limits:Limits){
   const used=bytes(JSON.stringify(s)), reserved=obligations(s);
@@ -91,12 +99,12 @@ function capacityOf(s:Snapshot,limits:Limits){
     polling_receipts_remaining:Math.max(0,limits.receipts-RESERVE-s.receipts.length)};
 }
 export class Queue{
-  private readonly epoch=randomUUID();
+  private readonly epoch:string;
   private readonly generations=new WeakMap<Principal,string>();
   private readonly generationPrincipals=new Map<string,WeakRef<Principal>>();
   private readonly uncertain=new Set<string>();
   private readonly observedNow=new Map<string,number>();
-  constructor(private store:SnapshotStore,private clock:()=>number,private valid:(p:Principal)=>boolean,private fixtureTerminal=false,private fixtureLive=false,private real?:RealFence){if(real&&(!fixtureTerminal||fixtureLive||store!==real))fail("internal");}
+  constructor(private store:SnapshotStore,private clock:()=>number,private valid:(p:Principal)=>boolean,private fixtureTerminal=false,private fixtureLive=false,private real?:RealFence){if(real&&(!fixtureTerminal||fixtureLive||store!==real))fail("internal");if(store.syntheticEpoch!==undefined&&(fixtureTerminal||fixtureLive||real||store.retainedCapacity))fail("internal");this.epoch=store.syntheticEpoch===undefined?randomUUID():id(store.syntheticEpoch);}
   private get limits():Limits{return this.store.retainedCapacity===true?RETAINED_LIMITS:LEGACY_LIMITS;}
   private generation(p:Principal):string {
     let g=this.generations.get(p);if(!g){
@@ -132,6 +140,8 @@ export class Queue{
       const {rev,data}=await this.store.read(p.agent);
       if(!this.valid(p))fail("unauthorized");
       const s=structuredClone(data);
+      if(s.siteEpoch!==undefined&&s.siteEpoch!==this.store.syntheticEpoch)fail("forbidden");
+      if(this.store.syntheticEpoch!==undefined&&(s.session||s.realAuthority||s.jobs.some(j=>isTerminal(j.request.operation))))fail("forbidden");
       migrateSession(s);
       let authority:Authority|undefined;
       if(this.real){
@@ -289,7 +299,7 @@ export class Queue{
     if(this.real&&op.kind==="terminal_read"){
       if(result.kind!=="terminal_read"||result.payload.eof)return false;
       // Exact complete marker, not the printf command echo.
-      const raw=Buffer.from(dataHex(result.payload.data),"hex").toString("latin1");
+      const raw=Array.from(dataHex(result.payload.data).match(/../g)??[],h=>String.fromCharCode(parseInt(h,16))).join("");
       if(!/(?:^|\n)LLMD_OK\r?\n/.test(raw))return false;
     }
     const end=sessionEnd(x);

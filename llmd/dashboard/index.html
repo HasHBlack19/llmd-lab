@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>LLMD operator — synthetic demo</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.mjs"></script>
+</head>
+<body>
+<main>
+<h1>LLMD operator</h1>
+<p class="notice">SYNTHETIC DEMO — no real device, credentials, or process control.</p>
+<label>Fixture <select id="fixture"><option>unknown</option><option>online</option><option>offline</option><option>unauthorized</option><option>disconnected</option><option>stale</option></select></label>
+<button id="refresh">Refresh fixture</button>
+<section aria-live="polite"><h2>Status</h2><p id="status">unknown</p><p id="queue"></p><p id="stop"></p></section>
+<section><h2>Controls</h2>
+<button id="disable" disabled>Request no new work</button>
+<p>Disabling new work does not stop active processes.</p>
+<label><input type="checkbox" id="confirm">Confirm request to stop the selected synthetic running job</label>
+<select id="job" aria-label="Running job"></select>
+<button id="request-stop" disabled>Request active-job stop</button>
+<p id="message" role="status"></p></section>
+<section><h2>Jobs / bounded output</h2><div id="jobs"></div></section>
+<section><h2>Audit (metadata only)</h2><div id="audit"></div></section>
+</main>
+</body></html>
