@@ -1,0 +1,61 @@
+name: A03-R2 verifier regression
+on:
+  push:
+    branches: [fix/a03-r2-verifier]
+    paths:
+      - 'llmd/audits/ASTRA-03/verify.py'
+      - 'llmd/audits/ASTRA-03/test_verify_r2.py'
+      - '.github/workflows/a03-r2-verifier-check.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verifier:
+    if: github.ref == 'refs/heads/fix/a03-r2-verifier'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Targeted verifier regressions
+        working-directory: llmd/audits/ASTRA-03
+        run: python3 -B -m unittest -v test_verify_r2
+      - name: Inspect saved failure (allowlisted files only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api repos/HasHBlack19/llmd-lab/actions/artifacts/15357108065/zip > "$RUNNER_TEMP/a03-evidence.zip"
+          python3 - <<'PY'
+          import io, os, tarfile, zipfile
+          from pathlib import Path, PurePosixPath
+          limit = 16 * 1024 * 1024
+          path = Path(os.environ["RUNNER_TEMP"]) / "a03-evidence.zip"
+          assert path.stat().st_size <= limit
+          with zipfile.ZipFile(path) as archive:
+              candidates = [z for z in archive.infolist() if PurePosixPath(z.filename).name == "guest-evidence.tar.gz"]
+              assert len(candidates) == 1
+              z = candidates[0]
+              assert z.filename == "guest-evidence.tar.gz" and not z.is_dir() and z.file_size <= limit
+              assert (z.external_attr >> 16) & 0o170000 in (0, 0o100000)
+              data = archive.read(z)
+          allowed = {"scope-verdict.txt", "client-exit", "fixture.log"}
+          saved = {}
+          total = 0
+          with tarfile.open(fileobj=io.BytesIO(data), mode="r|gz") as archive:
+              for member in archive:
+                  total += member.size
+                  assert total <= limit and member.size >= 0
+                  if member.name not in allowed:
+                      continue
+                  assert member.isfile() and member.name not in saved and member.size <= 65536
+                  saved[member.name] = archive.extractfile(member).read()
+          assert set(saved) == allowed
+          assert saved["client-exit"].strip() == b"4"
+          assert saved["fixture.log"] == b""
+          assert saved["scope-verdict.txt"].startswith(b"NO-GO")
+          assert b"Object of type bytes is not JSON serializable" in saved["scope-verdict.txt"]
+          print("Historical evidence: NO-GO, exit 4, empty receipts, serialization error confirmed")
+          print("No actual SQLite journal files were exported by the trial; synthetic SQLite regression only")
+          PY

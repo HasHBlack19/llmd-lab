@@ -441,6 +441,67 @@ class SystemdSessionTest(unittest.TestCase):
                 backend.start(self.b)
             self.assertEqual(effect.call_count, 1)
 
+    def test_transient_unit_without_pid_stays_ambiguous_and_never_retries(self):
+        # A03-R2: timer is armed, transient service is loaded but MainPID=0.
+        # No actual systemd, privileges, gate, or shell are used.
+        backend = s.Backend(self.db)
+        master, slave = s.os.pipe()
+        unit = dict(LoadState="loaded", ActiveState="inactive", SubState="dead",
+                    MainPID="0", Job="", InvocationID="",
+                    Untrusted="credential-canary")
+        ticks = iter((self.tick, self.tick, self.tick+1200))
+        with patch.object(s, "scope_ok", return_value=True), \
+             patch.object(s, "generation", return_value="broker"), \
+             patch.object(s, "guard_matches", return_value=True), \
+             patch.object(backend, "clock", return_value=(self.now, self.tick)), \
+             patch.object(s, "mono", side_effect=lambda: next(ticks, self.tick+1200)), \
+             patch.object(s.finite, "populated", return_value=False), \
+             patch.object(s.finite, "finite_limits"), \
+             patch.object(s, "ctl", return_value="active"), \
+             patch.object(s.os, "openpty", return_value=(master, slave)), \
+             patch("tty.setraw"), patch.object(s.fcntl, "ioctl"), \
+             patch.object(s, "session_properties", return_value=[]), \
+             patch.object(s.pwd, "getpwnam") as user, \
+             patch.object(s.subprocess, "Popen") as launch, \
+             patch.object(s, "properties", return_value=unit), \
+             patch.object(s.time, "sleep"), \
+             patch.object(s, "kill_exact") as kill, \
+             patch.object(s.os, "write") as gate_write, \
+             patch.object(s.sys, "stderr") as stderr:
+            user.return_value.pw_uid = 997
+            with self.assertRaises(ValueError):
+                backend.start(self.b)
+            r, m = s.lookup(self.db, self.b)
+            self.assertEqual(r["state"], "STOPPING")
+            self.assertEqual((m["attempted"], m["released"], m["invocation"]), (1, 0, ""))
+            self.assertTrue(s.stopped_intent(self.b))
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM quarantined WHERE session=?",
+                                                (self.b["session"],)).fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM verified_stops").fetchone())
+            with self.assertRaises(ValueError):
+                backend.start(self.b)
+            launch.assert_called_once()
+            kill.assert_called_once()
+            gate_write.assert_not_called()
+            output = "".join(str(call.args[0]) for call in stderr.write.call_args_list)
+            self.assertIn("event=start ", output)
+            self.assertIn("LoadState=loaded ActiveState=inactive SubState=dead main_pid=zero", output)
+            self.assertIn("event=start_cleanup", output)
+            self.assertNotIn("credential-canary", output)
+            self.assertNotIn(self.b["wire"], output)
+
+    def test_failure_diagnostic_never_formats_exception_or_changes_result(self):
+        with patch.object(s.sys, "stderr") as stderr:
+            try:
+                raise OSError("credential-canary")
+            except OSError as error:
+                s.failure_diagnostic("start", error)
+            output = "".join(str(call.args[0]) for call in stderr.write.call_args_list)
+            self.assertIn("failure=os@", output)
+            self.assertNotIn("credential-canary", output)
+            stderr.write.side_effect = OSError("unavailable journal")
+            s.failure_diagnostic("start", ValueError("secret"))
+
     def test_stop_refuses_wrong_invocation(self):
         backend = s.Backend(self.db)
         self.db.execute("UPDATE scope_meta SET attempted=1, invocation=? WHERE session=?",

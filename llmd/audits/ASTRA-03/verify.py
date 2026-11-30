@@ -7,29 +7,152 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import tempfile
 
-out, broker_db, client_db = map(Path, sys.argv[1:])
+MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
+MAX_ROWS = 1024
+MAX_ERRORS = 128
 errors = []
+EVIDENCE_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError,
+                   StopIteration, AttributeError, OverflowError, RecursionError, sqlite3.Error)
+
+# Only the original acceptance evidence columns, not arbitrary extra columns
+# (which may contain credentials in a future schema).
+BROKER_COLUMNS = {
+    "records": "session,scope,actor,wire,binding,state,expires,mono_end",
+    "scope_meta": "session,inode,guardian,mem,tasks,cpu,seq,seen,seen_wall,handoff,invocation,attempted,released",
+    "stop_progress": "session,binding,inode,invocation,attempted,cleanup",
+    "verified_stops": "session,binding,inode,invocation,attempted",
+    "effect_attempts": "session,request_id,job_id,lease_id,fence,write_id,wire,outcome",
+    "quarantined": "session",
+    "cancelled_allocations": "session,scope,actor,wire",
+}
+
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON member")
+        obj[key] = value
+    return obj
+
+
+def reject_constant(_):
+    raise ValueError("non-finite JSON number")
+
+
+def load_json(value):
+    return json.loads(value, object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
+def blob_json(value):
+    if isinstance(value, bytes):
+        return {"$sqlite_blob_hex": value.hex()}
+    raise TypeError("unsupported diagnostic value type")
+
+
+def diagnostic_json(value):
+    return json.dumps(value, default=blob_json, indent=2, sort_keys=True,
+                      ensure_ascii=True, allow_nan=False) + "\n"
+
+
+def write_atomic(path, text):
+    payload = text.encode("utf-8")
+    if len(payload) > MAX_EVIDENCE_BYTES:
+        raise ValueError("diagnostic exceeds byte limit")
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            name = file.name
+            file.write(payload)
+        os.replace(name, path)
+    finally:
+        if name is not None and os.path.exists(name):
+            os.unlink(name)
+
+
+def diagnostic(path, value):
+    try:
+        write_atomic(path, diagnostic_json(value))
+    except EVIDENCE_ERRORS as exc:
+        check(False, f"{path.name}: unavailable ({type(exc).__name__})")
+        # Explicitly incomplete, never a truncated or silently lossy snapshot.
+        try:
+            write_atomic(path, diagnostic_json({"incomplete": True, "error": type(exc).__name__}))
+        except EVIDENCE_ERRORS:
+            check(False, f"{path.name}: fallback unavailable")
+
+
+def read_rows(conn, sql):
+    rows = conn.execute(sql + f" LIMIT {MAX_ROWS + 1}").fetchall()
+    if len(rows) > MAX_ROWS:
+        raise ValueError("journal row limit")
+    return [dict(row) for row in rows]
+
+
+def collect_journals(client_path, broker_path):
+    summary, data = {}, {}
+    # Keep each successful query even when another table/journal is absent.
+    def collect(path, queries, target, label):
+        try:
+            with closing(db(path)) as conn:
+                conn.execute("BEGIN")
+                for key, query in queries.items():
+                    try:
+                        target[key] = read_rows(conn, query)
+                    except EVIDENCE_ERRORS as exc:
+                        check(False, f"{label}.{key}: unavailable ({type(exc).__name__})")
+        except EVIDENCE_ERRORS as exc:
+            check(False, f"{label}: unavailable ({type(exc).__name__})")
+    collect(client_path, {
+        "client_sessions": "SELECT id,scope,state,stop_proof,quarantined FROM sessions ORDER BY rowid",
+        "jobs": "SELECT id,terminal FROM jobs ORDER BY rowid",
+        "claims": "SELECT c.status,c.leased FROM claims c JOIN outbox o ON c.id=o.id ORDER BY o.ord",
+    }, summary, "client")
+    collect(broker_path, {table: "SELECT " + columns + " FROM " + table + " ORDER BY rowid"
+                          for table, columns in BROKER_COLUMNS.items()}, data, "broker")
+    return summary, data
+
+
+def scope_matches(session, sid, scope, opening):
+    # The Rust store persists w::encode(ScopeIdentity), not a scalar scope.
+    raw = session["scope"]
+    if not isinstance(raw, bytes):
+        return False
+    identity = load_json(raw)
+    request, lease = opening["request"], opening["lease"]
+    expected = {"agent_id": request["agent_id"], "job_id": request["job_id"],
+                "lease_id": lease["lease_id"], "fencing_token": lease["fencing_token"],
+                "generation": scope}
+    return (session["id"] == sid and type(identity) is dict
+            and identity == expected
+            and type(identity["fencing_token"]) is int
+            and type(lease["fencing_token"]) is int and lease["fencing_token"] > 0)
+
 
 
 def check(ok, detail):
     if not ok:
-        errors.append(detail)
+        if len(errors) < MAX_ERRORS:
+            errors.append(detail)
+        elif len(errors) == MAX_ERRORS:
+            errors.append("additional failures omitted; evidence incomplete")
 
 
 def db(path):
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
     return conn
 
 
 def wire(value):
-    return json.loads(bytes.fromhex(value))
+    return load_json(bytes.fromhex(value))
 
 
 def receipt(file):
-    return [json.loads(line.removeprefix("COMMITTED ")) for line in file.read_text().splitlines()
+    return [load_json(line.removeprefix("COMMITTED ")) for line in file.read_text().splitlines()
             if line.startswith("COMMITTED ")]
 
 
@@ -80,15 +203,15 @@ def get_unit(sample, name):
     return sample["units"].get(name, {})
 
 
-def verify():
+def verify(out, client_db, summary, data, timeline):
     check((out / "client-exit").read_text().strip() == "0", "nonzero client exit")
     check("bounded real route completed=10;" in (out / "client.log").read_text(), "client did not report 10")
-    observations = [json.loads(line) for line in (out / "observations.jsonl").read_text().splitlines()]
-    config = json.loads((out / "marker.json").read_text())
+    observations = [load_json(line) for line in (out / "observations.jsonl").read_text().splitlines()]
+    config = load_json((out / "marker.json").read_text())
     baseline, final = observations[0], observations[-1]
     check(empty(baseline.get("baseline")) and baseline["processes"] == [], "initial slice or identities not empty")
     check(empty(final.get("final")) and final["processes"] == [], "final slice or identities not empty")
-    check(not final.get("surviving_processes"), f"surviving recorded PID/start: {final.get('surviving_processes')}")
+    check(final.get("surviving_processes") == [], "surviving or missing recorded PID/start evidence")
     seen_client = [p for row in observations for p in row.get("processes", [])
                    if p["exe"] == "/opt/llmd-astra03/llmd-client"]
     check(bool(seen_client) and all(identity(p, config["agent_uid"], config["agent_gid"])
@@ -110,16 +233,13 @@ def verify():
               and reply["payload"] == {"route": "complete", "payload": {"accepted": True}}
               and request["payload"]["body"]["status"] == "succeeded", "uncorrelated completion receipt")
     with closing(db(client_db)) as client:
-        sessions = client.execute("SELECT id,scope,state,stop_proof,quarantined FROM sessions").fetchall()
-        summary = dict(client_sessions=[dict(r) for r in sessions], jobs=[dict(j) for j in
-                        client.execute("SELECT id,terminal FROM jobs ORDER BY rowid")])
-        check(len(sessions) == 2 and all(tuple(s)[2:] == (6, 1, 0) for s in sessions), "client sessions unresolved")
+        sessions = summary["client_sessions"]
+        check(len(sessions) == 2 and all((s["state"], s["stop_proof"], s["quarantined"]) == (6, 1, 0)
+                                         for s in sessions), "client sessions unresolved")
         check([j["id"] for j in summary["jobs"]] == expected
               and all(j["terminal"] == 1 for j in summary["jobs"]), "client jobs unresolved")
-        claims = [dict(r) for r in client.execute(
-            "SELECT c.status,c.leased FROM claims c JOIN outbox o ON c.id=o.id ORDER BY o.ord")]
-        claim_wires = [json.loads(c["leased"]) for c in claims]
-        summary["claims"] = [dict(status=c["status"], leased=w) for c, w in zip(claims, claim_wires)]
+        claims = summary["claims"]
+        claim_wires = [load_json(c["leased"]) for c in claims]
         check(all(c["status"] == 2 for c in claims)
               and [w["request"]["job_id"] for w in claim_wires] == expected
               and [w["lease"] for w in claim_wires] == leases, "client claims or lease/fence mismatch")
@@ -127,25 +247,22 @@ def verify():
               "client outbox pending or quarantined")
         for item in records:
             stored = client.execute("SELECT receipt FROM outbox WHERE id=?", (item["request"]["request_id"],)).fetchone()
-            check(stored is not None and stored[0] is not None and json.loads(stored[0]) == item["receipt"],
+            check(stored is not None and stored[0] is not None and load_json(stored[0]) == item["receipt"],
                   "client/fixture receipt mismatch")
-    with closing(db(broker_db)) as broker:
-        data = {table: [dict(r) for r in broker.execute("SELECT * FROM " + table)]
-                for table in ("records", "scope_meta", "stop_progress", "verified_stops",
-                              "effect_attempts", "quarantined", "cancelled_allocations")}
-    (out / "sqlite-evidence.json").write_text(json.dumps(dict(summary, broker=data), indent=2) + "\n")
     check(not data["quarantined"] and not data["cancelled_allocations"], "broker quarantine/cancellation")
     check(all(len(data[k]) == 2 for k in ("records", "scope_meta", "stop_progress", "verified_stops"))
           and len(data["effect_attempts"]) == 6, "broker journal row counts")
     openings = {wire(r["wire"])["request"]["job_id"]: r for r in data["records"]}
     checked_scopes = []
-    timeline = []
     previous_clear = 0
     previous_close = 0
     for suffix in ("", "-2"):
         row = openings["open" + suffix]
         sid, scope = row["session"], row["scope"]
-        check(sid != scope and any(s["id"] == sid and s["scope"] == scope for s in sessions), "cross-journal session/scope")
+        if not isinstance(scope, str) or not re.fullmatch("[a-f0-9]{32}", scope):
+            raise ValueError("invalid broker scope")
+        check(sid != scope and any(scope_matches(s, sid, scope, wire(row["wire"])) for s in sessions),
+              "cross-journal session/scope")
         checked_scopes.append(scope)
         meta, progress, proof = (next(s for s in data[k] if s["session"] == sid)
                                  for k in ("scope_meta", "stop_progress", "verified_stops"))
@@ -166,7 +283,7 @@ def verify():
             attempt = next(a for a in data["effect_attempts"] if a["job_id"] == job)
             j = wire(attempt["wire"])
             completed = completions[job]["request"]["payload"]
-            result = json.loads(attempt["outcome"])
+            result = load_json(attempt["outcome"])
             check(attempt["session"] == sid and j["request"]["job_id"] == job and
                   j["request"]["request_id"] == attempt["request_id"] and
                   j["lease"] == completed["lease"] and
@@ -256,16 +373,52 @@ def verify():
         check(all(idle(final.get("units", {}).get(scope, {}).get(u, {}))
                   for u in (name, timer, timer_service, slice_name)), f"{scope}: service/timer/slice work remains")
         check(not (Path("/sys/fs/cgroup/llmdsession.slice") / slice_name).exists(), f"{scope}: cgroup remains")
-    (out / "timeline.json").write_text(json.dumps(timeline, indent=2) + "\n")
     check(len(set(checked_scopes)) == 2 and set(final.get("units", {})) == set(checked_scopes),
           "unexpected or missing observed scope")
 
 
-try:
-    verify()
-except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, sqlite3.Error) as exc:
-    errors.append(f"evidence unavailable or malformed: {exc}")
-report = (["NO-GO"] + errors) if errors else ["PASS: two independently observed fixed sessions"]
-(out / "scope-verdict.txt").write_text("\n".join(report) + "\n")
-print("\n".join(report))
-sys.exit(bool(errors))
+def main(out, broker_db, client_db):
+    errors.clear()
+    # Never leave a stale PASS behind when a subsequent run fails.
+    try:
+        write_atomic(out / "scope-verdict.txt", "NO-GO\nverification incomplete\n")
+        for name in ("sqlite-evidence.json", "timeline.json"):
+            (out / name).unlink(missing_ok=True)
+    except EVIDENCE_ERRORS as exc:
+        print("NO-GO: diagnostic initialization failed", type(exc).__name__)
+        return 1
+    summary, data = collect_journals(client_db, broker_db)
+    # Raw SQLite values are never converted for comparisons. Decode claims
+    # only in a separate diagnostic view; retain their exact bytes as well.
+    view = dict(summary, broker=data)
+    if "claims" in summary:
+        view["claims"] = []
+        for claim in summary["claims"]:
+            entry = dict(claim)
+            try:
+                entry["leased_decoded"] = load_json(claim["leased"])
+            except EVIDENCE_ERRORS as exc:
+                check(False, f"client.claims: invalid leased JSON ({type(exc).__name__})")
+            view["claims"].append(entry)
+    if errors:
+        view["incomplete"] = True
+    diagnostic(out / "sqlite-evidence.json", view)
+    timeline = []
+    try:
+        verify(out, client_db, summary, data, timeline)
+    except EVIDENCE_ERRORS as exc:
+        # Exception strings may include arbitrary evidence or secrets.
+        check(False, f"evidence unavailable or malformed ({type(exc).__name__})")
+    diagnostic(out / "timeline.json", timeline)
+    report = (["NO-GO"] + errors) if errors else ["PASS: two independently observed fixed sessions"]
+    try:
+        write_atomic(out / "scope-verdict.txt", "\n".join(report) + "\n")
+    except EVIDENCE_ERRORS as exc:
+        print("NO-GO: verdict write failed", type(exc).__name__)
+        return 1
+    print("\n".join(report))
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    sys.exit(main(*map(Path, sys.argv[1:])))
