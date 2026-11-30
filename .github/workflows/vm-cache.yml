@@ -41,9 +41,9 @@ jobs:
           ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$work/boot.o" -o "$work/boot.img"
           test "$(stat -c %s "$work/boot.img")" = 512
           sudo install -d -o llmd-vmhost -g llmd-vmhost -m 0700 /var/tmp/llmd-smoke
-          sudo install -o root -g llmd-vmhost -m 0440 "$work/boot.img" /var/tmp/llmd-smoke/boot.img
+          sudo install -o llmd-vmhost -g llmd-vmhost -m 0600 "$work/boot.img" /var/tmp/llmd-smoke/boot.img
           set +e
-          sudo -u llmd-vmhost timeout --kill-after=5s 45s qemu-system-x86_64 -no-user-config -nodefaults -machine pc,accel=kvm -cpu host -smp 1 -m 128 -display none -monitor none -nic none -no-reboot -serial stdio -drive file=/var/tmp/llmd-smoke/boot.img,format=raw,if=ide,readonly=on -device isa-debug-exit,iobase=0xf4,iosize=0x04 -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny >"$out/kvm.log" 2>&1
+          sudo -u llmd-vmhost timeout --kill-after=5s 45s qemu-system-x86_64 -no-user-config -nodefaults -machine pc,accel=kvm -cpu host -smp 1 -m 128 -display none -monitor none -nic none -no-reboot -serial stdio -drive file=/var/tmp/llmd-smoke/boot.img,format=raw,if=ide -device isa-debug-exit,iobase=0xf4,iosize=0x04 -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny >"$out/kvm.log" 2>&1
           rc=$?
           set -e
           cat "$out/kvm.log"
@@ -51,12 +51,14 @@ jobs:
           test "$rc" -eq 33
           grep -q LLMD_KVM_GUEST_EXEC_PASS "$out/kvm.log"
       - name: Restore immutable Ubuntu base cache
+        if: always() && !cancelled()
         id: image-cache
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: .vm-base-cache/
           key: ubuntu-noble-amd64-base-v1-${{ env.BASE_SHA }}
       - name: Download and verify signed Ubuntu base
+        if: always() && !cancelled()
         shell: bash
         run: |
           set -euo pipefail
