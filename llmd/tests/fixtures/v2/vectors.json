@@ -1,0 +1,391 @@
+{
+  "strict_json": [
+    {
+      "json": "{\"n\":0}",
+      "valid": true
+    },
+    {
+      "json": "{\"n\":9007199254740991}",
+      "valid": true
+    },
+    {
+      "json": "{\"n\":9007199254740992}",
+      "valid": false
+    },
+    {
+      "json": "{\"n\":-0}",
+      "valid": false
+    },
+    {
+      "json": "{\"n\":1.0}",
+      "valid": false
+    },
+    {
+      "json": "{\"n\":1e0}",
+      "valid": false
+    },
+    {
+      "json": "{\"n\":01}",
+      "valid": false
+    },
+    {
+      "json": "{\"a\":{\"x\":1,\"\\u0078\":2}}",
+      "valid": false
+    },
+    {
+      "json": "{\"a\":\"\\ud800\"}",
+      "valid": false
+    },
+    {
+      "json": "{\"a\":\"\\ud83d\\ude00\"}",
+      "valid": true
+    }
+  ],
+  "requests": {
+    "heartbeat": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "capabilities": [
+          "ping",
+          "echo"
+        ],
+        "accepting": true
+      }
+    },
+    "claim": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "limit": 1
+      }
+    },
+    "events": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "job_id": "job",
+        "lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        },
+        "seq": 1,
+        "timestamp": 1,
+        "body": {
+          "kind": "state",
+          "payload": "running"
+        }
+      }
+    },
+    "complete": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "job_id": "job",
+        "lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        },
+        "timestamp": 2,
+        "body": {
+          "status": "succeeded",
+          "value": {
+            "kind": "pong"
+          }
+        }
+      }
+    },
+    "renew": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "job_id": "job",
+        "old_lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        },
+        "requested_expires_at": 150
+      }
+    },
+    "receipt": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "lookup",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "route": "renew",
+        "original_request_id": "r",
+        "job_id": "job",
+        "lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        }
+      }
+    },
+    "reconcile": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "deadline": 200,
+      "payload": {
+        "job_id": "job",
+        "historical_lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        },
+        "outcome": "unknown_outcome",
+        "reconciliation_id": "reconcile-1"
+      }
+    }
+  },
+  "responses": {
+    "heartbeat": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "server_time": 50,
+        "cancel_jobs": []
+      }
+    },
+    "claim": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "jobs": [
+          {
+            "request": {
+              "protocol_version": {
+                "major": 0,
+                "minor": 2
+              },
+              "request_id": "job-request",
+              "agent_id": "agent",
+              "job_id": "job",
+              "deadline": 200,
+              "operation": {
+                "kind": "echo",
+                "payload": {
+                  "text": "hello"
+                }
+              }
+            },
+            "lease": {
+              "lease_id": "lease",
+              "fencing_token": 1,
+              "expires_at": 100
+            }
+          }
+        ]
+      }
+    },
+    "events": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "accepted": true
+      }
+    },
+    "complete": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "accepted": true
+      }
+    },
+    "renew": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "job_id": "job",
+        "old_lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        },
+        "approved_expires_at": 140
+      }
+    },
+    "receipt": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "lookup",
+      "agent_id": "agent",
+      "payload": {
+        "status": "found",
+        "value": {
+          "original": {
+            "protocol_version": {
+              "major": 0,
+              "minor": 2
+            },
+            "request_id": "r",
+            "agent_id": "agent",
+            "deadline": 200,
+            "payload": {
+              "route": "renew",
+              "payload": {
+                "job_id": "job",
+                "old_lease": {
+                  "lease_id": "lease",
+                  "fencing_token": 1,
+                  "expires_at": 100
+                },
+                "requested_expires_at": 150
+              }
+            }
+          },
+          "reply": {
+            "protocol_version": {
+              "major": 0,
+              "minor": 2
+            },
+            "request_id": "r",
+            "agent_id": "agent",
+            "payload": {
+              "route": "renew",
+              "payload": {
+                "job_id": "job",
+                "old_lease": {
+                  "lease_id": "lease",
+                  "fencing_token": 1,
+                  "expires_at": 100
+                },
+                "approved_expires_at": 140
+              }
+            }
+          }
+        }
+      }
+    },
+    "receipt_missing": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "lookup",
+      "agent_id": "agent",
+      "payload": {
+        "status": "missing"
+      }
+    },
+    "reconcile": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "job_id": "job",
+        "historical_lease": {
+          "lease_id": "lease",
+          "fencing_token": 1,
+          "expires_at": 100
+        },
+        "reconciliation_id": "reconcile-1",
+        "accepted": true
+      }
+    },
+    "error_unsupported": {
+      "protocol_version": {
+        "major": 0,
+        "minor": 2
+      },
+      "request_id": "r",
+      "agent_id": "agent",
+      "payload": {
+        "code": "unsupported_version"
+      }
+    }
+  },
+  "typed_negative": [
+    {
+      "type": "claim",
+      "json": "{\"protocol_version\":{\"major\":0,\"minor\":1},\"request_id\":\"r\",\"agent_id\":\"agent\",\"deadline\":200,\"payload\":{\"limit\":1}}",
+      "code": "unsupported_version"
+    },
+    {
+      "type": "claim",
+      "json": "{\"protocol_version\":{\"major\":0,\"minor\":2},\"request_id\":\"r\",\"agent_id\":\"agent\",\"deadline\":200,\"payload\":{\"limit\":1,\"extra\":0}}",
+      "code": "invalid_request"
+    },
+    {
+      "type": "events",
+      "json": "{\"protocol_version\":{\"major\":0,\"minor\":2},\"request_id\":\"r\",\"agent_id\":\"agent\",\"deadline\":200,\"payload\":{\"job_id\":\"job\",\"lease\":{\"lease_id\":\"lease\",\"fencing_token\":1,\"expires_at\":100},\"seq\":0,\"timestamp\":1,\"body\":{\"kind\":\"state\",\"payload\":\"running\"}}}",
+      "code": "invalid_request"
+    },
+    {
+      "type": "events",
+      "json": "{\"protocol_version\":{\"major\":0,\"minor\":2},\"request_id\":\"r\",\"agent_id\":\"agent\",\"deadline\":200,\"payload\":{\"job_id\":\"job\",\"lease\":{\"lease_id\":\"lease\",\"fencing_token\":0,\"expires_at\":100},\"seq\":1,\"timestamp\":1,\"body\":{\"kind\":\"state\",\"payload\":\"running\"}}}",
+      "code": "invalid_request"
+    },
+    {
+      "type": "claim",
+      "json": "{\"protocol_version\":{\"major\":0,\"minor\":2},\"request_id\":\"r\",\"agent_id\":\"agent\",\"deadline\":200,\"payload\":{\"limit\":1.0}}",
+      "code": "invalid_request"
+    },
+    {
+      "type": "claim",
+      "json": "{\"protocol_version\":{\"major\":0,\"minor\":2},\"request_id\":\"r\",\"agent_id\":\"agent\",\"deadline\":200,\"payload\":{\"limit\":1,\"limit\":1}}",
+      "code": "invalid_request"
+    }
+  ]
+}

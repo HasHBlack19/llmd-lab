@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/llmd-protocol", "crates/llmd-security"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93.1"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+llmd-protocol = { path = "crates/llmd-protocol" }
+llmd-security = { path = "crates/llmd-security" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

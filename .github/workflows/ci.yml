@@ -1,0 +1,22 @@
+name: LLMD public contract tests
+on:
+  push:
+    branches: [main]
+    paths: ['llmd/**', '.github/workflows/ci.yml']
+  pull_request:
+    paths: ['llmd/**', '.github/workflows/ci.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test protocol and security crates
+        working-directory: llmd
+        run: |
+          rustup toolchain install 1.93.1 --profile minimal
+          cargo +1.93.1 test --workspace
