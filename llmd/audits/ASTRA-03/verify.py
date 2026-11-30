@@ -1,0 +1,271 @@
+"""Reconcile independent observations, fixture receipts and two read-only journals."""
+from contextlib import closing
+import json
+import os
+import pwd
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+out, broker_db, client_db = map(Path, sys.argv[1:])
+errors = []
+
+
+def check(ok, detail):
+    if not ok:
+        errors.append(detail)
+
+
+def db(path):
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def wire(value):
+    return json.loads(bytes.fromhex(value))
+
+
+def receipt(file):
+    return [json.loads(line.removeprefix("COMMITTED ")) for line in file.read_text().splitlines()
+            if line.startswith("COMMITTED ")]
+
+
+def split_fields(text):
+    return {k: v.split() for line in text.splitlines() if ":" in line for k, v in [line.split(":", 1)]}
+
+
+def empty(group):
+    return (group is not None and "populated 0" in (group["files"]["cgroup.events"] or "").splitlines()
+            and group["files"]["cgroup.procs"] == "")
+
+
+def enforced(group):
+    if group is None:
+        return False
+    files = group["files"]
+    try:
+        quota, period = map(int, files["cpu.max"].split())
+        return (0 < int(files["memory.max"]) <= 134217728 and files["memory.swap.max"] == "0"
+                and 0 < int(files["pids.max"]) <= 16 and 0 < quota * 2 <= period)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def idle(unit):
+    return (unit.get("LoadState") in ("loaded", "not-found")
+            and unit.get("ActiveState") in ("inactive", "failed")
+            and unit.get("MainPID", "0") == "0" and unit.get("Job") in ("0", ""))
+
+
+def duration_seconds(value):
+    scales = {"min": 60, "s": 1, "ms": .001, "us": .000001, "µs": .000001}
+    parts = re.findall(r"(\d+(?:\.\d+)?)(min|ms|us|µs|s)", value)
+    if not parts or "".join(number + scale for number, scale in parts) != "".join(value.split()):
+        return 0
+    return sum(float(number) * scales[scale] for number, scale in parts)
+
+
+def identity(proc, uid, gid):
+    s = split_fields(proc["status"])
+    return (s.get("Uid") == [str(uid)] * 4 and s.get("Gid") == [str(gid)] * 4
+            and all(group == str(gid) for group in s.get("Groups", []))
+            and s.get("NoNewPrivs") == ["1"]
+            and all(s.get(cap) == ["0000000000000000"] for cap in ("CapEff", "CapPrm", "CapInh", "CapAmb")))
+
+
+def get_unit(sample, name):
+    return sample["units"].get(name, {})
+
+
+def verify():
+    check((out / "client-exit").read_text().strip() == "0", "nonzero client exit")
+    check("bounded real route completed=10;" in (out / "client.log").read_text(), "client did not report 10")
+    observations = [json.loads(line) for line in (out / "observations.jsonl").read_text().splitlines()]
+    config = json.loads((out / "marker.json").read_text())
+    baseline, final = observations[0], observations[-1]
+    check(empty(baseline.get("baseline")) and baseline["processes"] == [], "initial slice or identities not empty")
+    check(empty(final.get("final")) and final["processes"] == [], "final slice or identities not empty")
+    check(not final.get("surviving_processes"), f"surviving recorded PID/start: {final.get('surviving_processes')}")
+    seen_client = [p for row in observations for p in row.get("processes", [])
+                   if p["exe"] == "/opt/llmd-astra03/llmd-client"]
+    check(bool(seen_client) and all(identity(p, config["agent_uid"], config["agent_gid"])
+                                    and p["time_ns"] == f"time:[{config['time_namespace']}]"
+                                    for p in seen_client), "client process identity or observation")
+    records = receipt(out / "fixture.log")
+    expected = [job + suffix for suffix in ("", "-2") for job in ("open", "write", "read", "resize", "close")]
+    check([r["request"]["payload"]["job_id"] for r in records] == expected, "fixture completion sequence")
+    completions = {r["request"]["payload"]["job_id"]: r for r in records}
+    leases = [r["request"]["payload"]["lease"] for r in records]
+    fences = [l["fencing_token"] for l in leases]
+    check(len(set(fences)) == 10 and fences == sorted(fences)
+          and len({l["lease_id"] for l in leases}) == 10, "fixture lease/fence identities")
+    for r in records:
+        request, rec = r["request"], r["receipt"]
+        original, reply = rec["original"], rec["reply"]
+        check(original == dict(request, payload={"route": "complete", "payload": request["payload"]})
+              and reply["request_id"] == request["request_id"] and reply["agent_id"] == request["agent_id"]
+              and reply["payload"] == {"route": "complete", "payload": {"accepted": True}}
+              and request["payload"]["body"]["status"] == "succeeded", "uncorrelated completion receipt")
+    with closing(db(client_db)) as client:
+        sessions = client.execute("SELECT id,scope,state,stop_proof,quarantined FROM sessions").fetchall()
+        summary = dict(client_sessions=[dict(r) for r in sessions], jobs=[dict(j) for j in
+                        client.execute("SELECT id,terminal FROM jobs ORDER BY rowid")])
+        check(len(sessions) == 2 and all(tuple(s)[2:] == (6, 1, 0) for s in sessions), "client sessions unresolved")
+        check([j["id"] for j in summary["jobs"]] == expected
+              and all(j["terminal"] == 1 for j in summary["jobs"]), "client jobs unresolved")
+        claims = [dict(r) for r in client.execute(
+            "SELECT c.status,c.leased FROM claims c JOIN outbox o ON c.id=o.id ORDER BY o.ord")]
+        claim_wires = [json.loads(c["leased"]) for c in claims]
+        summary["claims"] = [dict(status=c["status"], leased=w) for c, w in zip(claims, claim_wires)]
+        check(all(c["status"] == 2 for c in claims)
+              and [w["request"]["job_id"] for w in claim_wires] == expected
+              and [w["lease"] for w in claim_wires] == leases, "client claims or lease/fence mismatch")
+        check(client.execute("SELECT count(*) FROM outbox WHERE receipt IS NULL OR quarantined!=0").fetchone()[0] == 0,
+              "client outbox pending or quarantined")
+        for item in records:
+            stored = client.execute("SELECT receipt FROM outbox WHERE id=?", (item["request"]["request_id"],)).fetchone()
+            check(stored is not None and stored[0] is not None and json.loads(stored[0]) == item["receipt"],
+                  "client/fixture receipt mismatch")
+    with closing(db(broker_db)) as broker:
+        data = {table: [dict(r) for r in broker.execute("SELECT * FROM " + table)]
+                for table in ("records", "scope_meta", "stop_progress", "verified_stops",
+                              "effect_attempts", "quarantined", "cancelled_allocations")}
+    (out / "sqlite-evidence.json").write_text(json.dumps(dict(summary, broker=data), indent=2) + "\n")
+    check(not data["quarantined"] and not data["cancelled_allocations"], "broker quarantine/cancellation")
+    check(all(len(data[k]) == 2 for k in ("records", "scope_meta", "stop_progress", "verified_stops"))
+          and len(data["effect_attempts"]) == 6, "broker journal row counts")
+    openings = {wire(r["wire"])["request"]["job_id"]: r for r in data["records"]}
+    checked_scopes = []
+    timeline = []
+    previous_clear = 0
+    previous_close = 0
+    for suffix in ("", "-2"):
+        row = openings["open" + suffix]
+        sid, scope = row["session"], row["scope"]
+        check(sid != scope and any(s["id"] == sid and s["scope"] == scope for s in sessions), "cross-journal session/scope")
+        checked_scopes.append(scope)
+        meta, progress, proof = (next(s for s in data[k] if s["session"] == sid)
+                                 for k in ("scope_meta", "stop_progress", "verified_stops"))
+        inv = meta["invocation"]
+        check(row["state"] == "STOPPED" and progress["cleanup"] == 1
+              and re.fullmatch("[a-f0-9]{32}", inv) and meta["attempted"] == meta["released"] == 1
+              and meta["guardian"] == config["guardian"]
+              and all((p["binding"], p["inode"], p["invocation"], p["attempted"]) ==
+                      (row["binding"], meta["inode"], inv, 1) for p in (proof, progress)), f"{scope}: durable stop proof")
+        opening = completions["open" + suffix]["request"]["payload"]
+        closing_job = completions["close" + suffix]["request"]["payload"]
+        check(opening["lease"] == wire(row["wire"])["lease"] and
+              opening["body"]["value"]["payload"]["session_id"] == sid and
+              closing_job["body"]["value"] == {"kind": "terminal_closed",
+                  "payload": {"session_id": sid, "state": "stopped_verified"}}, f"{scope}: open/close correlation")
+        for verb in ("write", "read", "resize"):
+            job = verb + suffix
+            attempt = next(a for a in data["effect_attempts"] if a["job_id"] == job)
+            j = wire(attempt["wire"])
+            completed = completions[job]["request"]["payload"]
+            result = json.loads(attempt["outcome"])
+            check(attempt["session"] == sid and j["request"]["job_id"] == job and
+                  j["request"]["request_id"] == attempt["request_id"] and
+                  j["lease"] == completed["lease"] and
+                  (attempt["lease_id"], attempt["fence"]) == (j["lease"]["lease_id"], j["lease"]["fencing_token"])
+                  and result == completed["body"]["value"], f"{job}: broker effect/fixture receipt correlation")
+            if verb == "read":
+                payload = result["payload"]
+                raw = bytes.fromhex(payload["data"]["data"])
+                check(j["request"]["operation"]["payload"]["max_bytes"] == 256 and
+                      payload["cursor"] == 0 and payload["eof"] is False and
+                      0 < len(raw) == payload["next_cursor"] <= 256 and
+                      re.search(rb"(?:^|\n)LLMD_OK\r?\n", raw) is not None, f"{job}: actual standalone marker")
+        name = f"llmdsess-{scope}.service"
+        timer = f"llmdsesswatch-{scope}.timer"
+        timer_service = f"llmdsesswatch-{scope}.service"
+        slice_name = f"llmdsession-{scope}.slice"
+        cgpath = f"/llmdsession.slice/{slice_name}/{name}"
+        samples = [r["sample"] for r in observations if r.get("sample", {}).get("scope") == scope]
+        started = [s for s in samples if get_unit(s, name).get("InvocationID") == inv
+                   and int(get_unit(s, name).get("MainPID", "0")) > 0]
+        check(bool(started), f"{scope}: active invocation missing")
+        if not started:
+            continue
+        first = started[0]
+        pid = int(get_unit(first, name)["MainPID"])
+        props = get_unit(first, name)
+        check(all(int(get_unit(s, name)["MainPID"]) == pid for s in started)
+              and props["ControlGroup"] == cgpath and props["User"] == props["Group"] == "llmd-session"
+              and props["NoNewPrivileges"] == props["ProtectControlGroups"] == props["Transient"] == "yes"
+              and props["Delegate"] == "no" and props["KillMode"] == "control-group"
+              and 0 < duration_seconds(props["RuntimeMaxUSec"]) <= 30 and not props["DropInPaths"],
+              f"{scope}: effective service restrictions")
+        if previous_clear:
+            check(min(s["mono_ns"] for s in samples) > previous_clear and
+                  min(s["mono_ns"] for s in samples) > previous_close,
+                  f"{scope}: successor began before first close")
+        check(any(s["before"] and s["before"]["inode"] == meta["inode"] and enforced(s["before"])
+                  and enforced(s["child"]) and get_unit(s, timer).get("ActiveState") == "active"
+                  for s in started), f"{scope}: kernel controller values or timer missing")
+        procs = [p for s in started for p in s["processes"] if p["pid"] == pid]
+        tty = [p for p in procs if p["exe"] == os.path.realpath("/bin/sh") and p["tty_nr"] != 0
+               and p["stdio"][0] is not None and p["stdio"][0].startswith("/dev/pts/")
+               and len(set(p["stdio"])) == 1 and p["cgroup"] == "0::" + cgpath]
+        gates = [p for p in procs if p["exe"] == "/usr/local/libexec/llmd-personal/gate"]
+        check(bool(gates) and bool(tty) and len({p["start"] for p in gates + tty}) == 1,
+              f"{scope}: gate-to-shell PID/start/controlling PTY proof")
+        check(tty and all(identity(p, config["session_uid"], pwd.getpwnam("llmd-session").pw_gid)
+                          for p in tty), f"{scope}: shell identity")
+        quota_limits = {"work": (64 * 1024**2, 8192), "tmp": (32 * 1024**2, 4096),
+                        "dev/shm": (32 * 1024**2, 4096)}
+        check(any(all(0 < p.get("quotas", {}).get(mount, [0, 0])[i] <= limit[i]
+                      for mount, limit in quota_limits.items() for i in (0, 1))
+                  and len(p.get("mounts", [])) == 3
+                  and all(" - tmpfs " in m for m in p["mounts"]) for p in tty),
+              f"{scope}: tmpfs mount bounds missing")
+        check({tuple(p.get("winsize", [])) for p in tty} >= {(24, 80), (30, 90)}, f"{scope}: kernel PTY resize evidence")
+        reaped = [s for s in samples if s["mono_ns"] > first["mono_ns"]
+                  and (empty(s["before"]) or empty(s["after"]))
+                  and get_unit(s, name).get("InvocationID") == inv
+                  and get_unit(s, name).get("MainPID") == "0"
+                  and get_unit(s, name).get("ExecMainPID") == str(pid)
+                  and get_unit(s, name).get("ExecMainCode") in ("1", "2", "3")]
+        check(bool(reaped), f"{scope}: independent exact empty/reap evidence missed")
+        if reaped:
+            evidence = reaped[0]
+            groups = [g for g in (evidence["before"], evidence["after"]) if empty(g)]
+            check(all(g["inode"] == meta["inode"] for g in groups), f"{scope}: different cgroup inode")
+            previous_clear = max(g["mono_ns"] for g in groups)
+        retired = next((r for r in observations if r.get("retired") == scope), None)
+        check(retired is not None and all(idle(retired["units"].get(u, {}))
+                                         for u in (name, timer, timer_service, slice_name)),
+              f"{scope}: independent post-cleanup unit/timer idle evidence")
+        previous_close = completions["close" + suffix]["mono_ns"]
+        timeline.append(dict(scope=scope, session=sid, invocation=inv, inode=meta["inode"],
+                             main_pid=pid, start_ticks=sorted({p["start"] for p in gates + tty}),
+                             first_running_observed_ns=first["mono_ns"],
+                             latch_wall_ns=next((s["latch_wall_ns"] for s in samples if s["latch_wall_ns"]), None),
+                             reap_observed_ns=reaped[0]["mono_ns"] if reaped else None,
+                             reap_manager_mono_usec=get_unit(reaped[0], name).get("ExecMainExitTimestampMonotonic")
+                             if reaped else None,
+                             retired_observed_ns=retired["mono_ns"] if retired else None,
+                             completion_observed_ns={job + suffix: completions[job + suffix]["mono_ns"]
+                                                     for job in ("open", "write", "read", "resize", "close")}))
+        check(previous_clear and previous_clear < previous_close, f"{scope}: missing stop evidence before close")
+        if retired is not None:
+            previous_clear = max(previous_clear, retired["mono_ns"])
+        check(all(idle(final.get("units", {}).get(scope, {}).get(u, {}))
+                  for u in (name, timer, timer_service, slice_name)), f"{scope}: service/timer/slice work remains")
+        check(not (Path("/sys/fs/cgroup/llmdsession.slice") / slice_name).exists(), f"{scope}: cgroup remains")
+    (out / "timeline.json").write_text(json.dumps(timeline, indent=2) + "\n")
+    check(len(set(checked_scopes)) == 2 and set(final.get("units", {})) == set(checked_scopes),
+          "unexpected or missing observed scope")
+
+
+try:
+    verify()
+except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, sqlite3.Error) as exc:
+    errors.append(f"evidence unavailable or malformed: {exc}")
+report = (["NO-GO"] + errors) if errors else ["PASS: two independently observed fixed sessions"]
+(out / "scope-verdict.txt").write_text("\n".join(report) + "\n")
+print("\n".join(report))
+sys.exit(bool(errors))
