@@ -70,6 +70,7 @@ pub struct Scheduler<'a> {
     last_contact: Option<u64>,
     stat_route: Option<&'a routing::FixedStatRoute<'a>>,
     sessions: Option<session_runtime::SessionRuntime<'a>>,
+    fixed_hosted: bool,
 }
 
 impl<'a> Scheduler<'a> {
@@ -86,6 +87,7 @@ impl<'a> Scheduler<'a> {
             last_contact: None,
             stat_route: None,
             sessions: None,
+            fixed_hosted: false,
         }
     }
 
@@ -108,6 +110,18 @@ impl<'a> Scheduler<'a> {
             self.stop.clone(),
         ));
         self
+    }
+
+    /// Trusted local composition for the fixed hosted acceptance profile only.
+    /// Not selected by a job, transport response, or caller-supplied capability list.
+    pub fn with_fixed_hosted_sessions(
+        self,
+        admission: crate::session::SessionAdmission<'a>,
+        route: &'a dyn session_runtime::SessionRoute,
+    ) -> Self {
+        let mut scheduler = self.with_sessions(admission, route);
+        scheduler.fixed_hosted = true;
+        scheduler
     }
 
     /// Observe only freshly correlated and durably acknowledged heartbeats.
@@ -325,6 +339,22 @@ impl<'a> Scheduler<'a> {
         {
             capabilities.push(w::OperationKind::FilesStat);
         }
+        if self.fixed_hosted {
+            // Fixed-real-v1 accepts only this subset of the existing wire ABI.
+            // Preserve grant-dependent Open versus followup selection above.
+            capabilities.retain(|kind| {
+                matches!(
+                    kind,
+                    w::OperationKind::Ping
+                        | w::OperationKind::SystemStatus
+                        | w::OperationKind::TerminalOpen
+                        | w::OperationKind::TerminalRead
+                        | w::OperationKind::TerminalWrite
+                        | w::OperationKind::TerminalResize
+                        | w::OperationKind::TerminalClose
+                )
+            });
+        }
         let heartbeat = self.request(
             w::Mutation::Heartbeat(w::Heartbeat {
                 capabilities,
@@ -368,6 +398,19 @@ impl<'a> Scheduler<'a> {
         let Some(job) = claimed.jobs.into_iter().next() else {
             return Ok(Tick::Idle);
         };
+        // A claimed job is not authority to leave the fixed hosted route.
+        if self.fixed_hosted
+            && !matches!(
+                &job.request.operation,
+                w::Operation::TerminalOpen { .. }
+                    | w::Operation::TerminalRead { .. }
+                    | w::Operation::TerminalWrite { .. }
+                    | w::Operation::TerminalResize { .. }
+                    | w::Operation::TerminalClose { .. }
+            )
+        {
+            return Err(E::Forbidden.into());
+        }
         if let Some(runtime) = &mut self.sessions {
             // Retain unique grant in self even when the tick future is dropped.
             let view = Scheduler {
@@ -385,6 +428,7 @@ impl<'a> Scheduler<'a> {
                 last_contact: self.last_contact,
                 stat_route: self.stat_route,
                 sessions: None,
+                fixed_hosted: self.fixed_hosted,
             };
             runtime.execute(&view, job).await?;
         } else {

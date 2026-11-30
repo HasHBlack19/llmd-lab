@@ -39,6 +39,7 @@ struct Fixture {
     pause_after_live_ack: AtomicBool,
     bad_claim_correlation: AtomicBool,
     calls: Mutex<Vec<&'static str>>,
+    heartbeat_wire: Mutex<Vec<Vec<u8>>>,
     state: Mutex<StoreState>,
     job: Mutex<Option<w::LeasedJob>>,
 }
@@ -366,6 +367,7 @@ impl TransportV2 for Fixture {
         Box::pin(async move {
             self.observe_send(&r, w::Mutation::Heartbeat(r.payload.clone()));
             self.log("heartbeat");
+            self.heartbeat_wire.lock().unwrap().push(w::encode(&r)?);
             if self.pend_heartbeat.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -1195,6 +1197,19 @@ mod session_lifecycle {
             )
         }
 
+        fn hosted_scheduler(&self) -> Scheduler<'_> {
+            self.f.scheduler().with_fixed_hosted_sessions(
+                SessionAdmission {
+                    policy: self,
+                    environment: self,
+                    store: self,
+                    watchdog: self,
+                    receipts: self,
+                },
+                self,
+            )
+        }
+
         fn transition(&self, binding: &SessionBinding, next: SessionState) -> Result<()> {
             let mut slot = self.record.lock().unwrap();
             let record = slot.as_mut().ok_or(E::Conflict)?;
@@ -1549,6 +1564,149 @@ mod session_lifecycle {
                 .unwrap()
                 .push(receipt.original.request_id.clone());
             Ok(())
+        }
+    }
+
+    fn heartbeat_kinds(f: &Fixture, index: usize) -> Vec<w::OperationKind> {
+        let wire = f.heartbeat_wire.lock().unwrap();
+        let heartbeat = w::decode::<Req<w::Heartbeat>>(&wire[index]).unwrap();
+        assert!(heartbeat.payload.accepting);
+        // The typed request delivered to TransportV2 is the same one durably
+        // acknowledged by the scheduler, not a reconstructed capability sample.
+        assert!(f.state.lock().unwrap().receipts.iter().any(|receipt| {
+            receipt.original.request_id == heartbeat.request_id
+                && receipt.original.agent_id == heartbeat.agent_id
+                && receipt.original.deadline == heartbeat.deadline
+                && receipt.original.payload == w::Mutation::Heartbeat(heartbeat.payload.clone())
+        }));
+        heartbeat.payload.capabilities
+    }
+
+    #[test]
+    fn s14_hosted_heartbeat_wire() {
+        use w::OperationKind as K;
+        let f = Fixture::default();
+        f.now.store(100, Ordering::SeqCst);
+        let h = Harness::new(&f);
+        let mut s = h.hosted_scheduler();
+        let idle = vec![K::Ping, K::SystemStatus, K::TerminalOpen];
+        let active = vec![
+            K::Ping,
+            K::SystemStatus,
+            K::TerminalRead,
+            K::TerminalWrite,
+            K::TerminalResize,
+            K::TerminalClose,
+        ];
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        assert_eq!(heartbeat_kinds(&f, 0), idle);
+        h.open_job();
+        assert_eq!(run(s.tick()).unwrap(), Tick::Completed);
+        assert_eq!(h.state(), SessionState::Live);
+        assert_eq!(heartbeat_kinds(&f, 1), idle);
+        f.now.store(120, Ordering::SeqCst);
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        assert_eq!(heartbeat_kinds(&f, 2), active);
+        h.enqueue(
+            "close",
+            w::Operation::TerminalClose {
+                session_id: RequestId::new("session").unwrap(),
+            },
+            350,
+        );
+        assert_eq!(run(s.tick()).unwrap(), Tick::Completed);
+        assert_eq!(heartbeat_kinds(&f, 3), active);
+        assert_eq!(h.state(), SessionState::StoppedVerified);
+        assert_eq!(h.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(h.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        assert_eq!(heartbeat_kinds(&f, 4), idle);
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        assert_eq!(heartbeat_kinds(&f, 5), idle);
+        let wire = f.heartbeat_wire.lock().unwrap();
+        assert_eq!(wire.len(), 6);
+        let mut jsonl = String::new();
+        for (index, label) in [
+            (0, "before_open"),
+            (2, "active"),
+            (4, "after_close"),
+            (5, "final_idle"),
+        ] {
+            use std::fmt::Write as _;
+            writeln!(
+                jsonl,
+                "{{\"state\":\"{label}\",\"heartbeat\":{}}}",
+                std::str::from_utf8(&wire[index]).unwrap()
+            )
+            .unwrap();
+        }
+        if let Some(path) = std::env::var_os("LLMD_S14_HEARTBEATS") {
+            std::fs::write(path, jsonl).unwrap();
+        }
+    }
+
+    #[test]
+    fn s14_legacy_heartbeat_modes_unchanged() {
+        use w::OperationKind as K;
+        let f = Fixture::default();
+        f.now.store(100, Ordering::SeqCst);
+        let mut s = f.scheduler();
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        assert_eq!(heartbeat_kinds(&f, 0), vec![K::Ping, K::Echo, K::SystemStatus]);
+
+        let f = Fixture::default();
+        f.now.store(100, Ordering::SeqCst);
+        let h = Harness::new(&f);
+        let mut s = h.scheduler();
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        let idle = vec![K::Ping, K::Echo, K::SystemStatus, K::TerminalOpen];
+        assert_eq!(heartbeat_kinds(&f, 0), idle);
+        h.open_job();
+        assert_eq!(run(s.tick()).unwrap(), Tick::Completed);
+        h.enqueue(
+            "close",
+            w::Operation::TerminalClose {
+                session_id: RequestId::new("session").unwrap(),
+            },
+            350,
+        );
+        assert_eq!(run(s.tick()).unwrap(), Tick::Completed);
+        assert_eq!(
+            heartbeat_kinds(&f, 2),
+            vec![
+                K::Ping,
+                K::SystemStatus,
+                K::TerminalRead,
+                K::TerminalWrite,
+                K::TerminalResize,
+                K::TerminalClose,
+            ]
+        );
+        assert_eq!(run(s.tick()).unwrap(), Tick::Idle);
+        assert_eq!(heartbeat_kinds(&f, 3), idle);
+    }
+
+    #[test]
+    fn s14_hosted_rejects_nonfixed_claims_before_dispatch() {
+        for operation in [
+            w::Operation::Ping,
+            w::Operation::Echo { text: "echo".into() },
+            w::Operation::SystemStatus,
+            w::Operation::TerminalOpenLive {
+                profile_id: RequestId::new("ordinary").unwrap(),
+                rows: 24,
+                cols: 80,
+            },
+        ] {
+            let f = Fixture::default();
+            f.now.store(100, Ordering::SeqCst);
+            let h = Harness::new(&f);
+            let mut s = h.hosted_scheduler();
+            *f.job.lock().unwrap() = Some(job(operation));
+            assert_eq!(run(s.tick()).unwrap_err().code, E::Forbidden);
+            assert!(s.quarantined());
+            assert!(h.record.lock().unwrap().is_none());
+            assert!(!f.calls.lock().unwrap().contains(&"policy"));
         }
     }
 

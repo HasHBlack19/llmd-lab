@@ -20,7 +20,9 @@ fn main() -> ExitCode {
     }
     if let ["--session-site-acceptance", root, source, config] = args.as_slice() {
         return match llmd_cli::session_runtime::system::run_site_acceptance(
-            std::path::Path::new(root), source, std::path::Path::new(config),
+            std::path::Path::new(root),
+            source,
+            std::path::Path::new(config),
         ) {
             Ok(n) => {
                 println!("bounded Site route completed={n}; external physical evidence required");

@@ -173,7 +173,8 @@ impl<'a> LocalPolicy<'a> {
         let actor = RequestId::new(c.actor.as_str())?;
         let agent = AgentId::new(c.agent.as_str())?;
         operation.validate()?;
-        if &agent != verified_agent || c.expires_at > w::MAX_SAFE
+        if &agent != verified_agent
+            || c.expires_at > w::MAX_SAFE
             || clock.now() >= c.expires_at
             || !matches!(&operation, w::Operation::TerminalOpen {
                 profile_id, rows: 24, cols: 80, ttl_ms: 30_000
@@ -182,13 +183,22 @@ impl<'a> LocalPolicy<'a> {
             return Err(E::Forbidden.into());
         }
         Self {
-            actor, agent, expires_at: c.expires_at, max_jobs: 5, live: None,
+            actor,
+            agent,
+            expires_at: c.expires_at,
+            max_jobs: 5,
+            live: None,
             state: Mutex::new(State {
-                operations: vec![operation], seen: Vec::new(),
-                ordered_confirmed: None, revoked: false,
+                operations: vec![operation],
+                seen: Vec::new(),
+                ordered_confirmed: None,
+                revoked: false,
             }),
-            clock, audit, control,
-        }.with_ordered_acceptance()
+            clock,
+            audit,
+            control,
+        }
+        .with_ordered_acceptance()
     }
 
     /// Trusted one-session acceptance only. The scheduler must positively
