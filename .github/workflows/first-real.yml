@@ -20,6 +20,23 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Ensure prior attempt never launched guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/HasHBlack19/llmd-lab/actions/runs/46375782792 > "$RUNNER_TEMP/previous-run.json"
+          gh api repos/HasHBlack19/llmd-lab/actions/runs/46375782792/jobs > "$RUNNER_TEMP/previous-jobs.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          run = json.loads((p / "previous-run.json").read_text())
+          jobs = json.loads((p / "previous-jobs.json").read_text())["jobs"]
+          assert run["status"] == "completed" and run["conclusion"] == "failure"
+          steps = [s for j in jobs for s in j["steps"] if s["name"] == "Run offline installation and stream guest diagnostics"]
+          assert len(steps) == 1 and steps[0]["conclusion"] == "skipped", "prior guest launch cannot be ruled out"
+          PY
       - name: Restore verified Ubuntu image
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
