@@ -8,6 +8,7 @@ import sqlite3
 import time
 from pathlib import Path
 from contextlib import closing
+from native_adapter import NativeCaller, decode_native_response, verify_native_transcript
 
 JOBS = ("open", "write", "read", "resize", "close")
 FIXED = "7072696e746620274c4c4d445f25735c6e27204f4b0a"
@@ -54,15 +55,20 @@ def fields(verb, sid):
 def result_value(verb, value, sid):
     need(type(value) is dict and set(value) == {"kind","payload"})
     p = value["payload"]
+    need(type(p) is dict)
     if verb == "open":
-        need(value["kind"] == "terminal_opened" and safe_id(p["session_id"]))
+        need(value["kind"] == "terminal_opened" and set(p)=={"session_id","expires_at"}
+             and safe_id(p["session_id"]) and type(p["expires_at"]) is int and p["expires_at"]>0)
         return p["session_id"]
-    need(p["session_id"] == sid)
+    need(safe_id(sid))
+    if verb != "read": need(p.get("session_id") == sid)
     if verb == "write":
         need(value == {"kind":"terminal_written","payload":{"session_id":sid,
              "write_id":"write-fixed","bytes":len(FIXED)//2}})
     elif verb == "read":
-        need(value["kind"]=="terminal_read" and p["data"]["encoding"]=="hex")
+        need(value["kind"]=="terminal_read" and set(p)=={"cursor","next_cursor","data","eof"}
+             and type(p["data"]) is dict and set(p["data"])=={"encoding","data"}
+             and p["data"]["encoding"]=="hex")
         h=p["data"]["data"]
         need(isinstance(h,str) and re.fullmatch(r"(?:[0-9a-f]{2}){1,256}",h))
         raw=bytes.fromhex(h)
@@ -76,23 +82,40 @@ def result_value(verb, value, sid):
     return sid
 
 def validate_result(item, agent, verb):
+    need(type(item) is dict and set(item)=={"agent_id","job_id","request_id","status","stored_state","completion"})
     need((item["agent_id"],item["job_id"],item["request_id"])==(agent,verb,"req-"+verb))
     if item["status"]=="pending":
         need(item["completion"] is None and item["stored_state"] in ("queued","leased","running"))
         return None
     need(item["status"]=="completed" and item["stored_state"]=="succeeded")
     c=item["completion"]
-    need(c["job_id"]==verb and c["body"]["status"]=="succeeded")
+    need(type(c) is dict and set(c)=={"job_id","lease","timestamp","body"}
+         and c["job_id"]==verb and type(c["timestamp"]) is int
+         and type(c["body"]) is dict and set(c["body"])=={"status","value"}
+         and c["body"]["status"]=="succeeded")
+    l=c["lease"]
+    need(type(l) is dict and set(l)=={"lease_id","fencing_token","expires_at"}
+         and safe_id(l["lease_id"]) and type(l["fencing_token"]) is int and l["fencing_token"]>0
+         and type(l["expires_at"]) is int and 0<=c["timestamp"]<l["expires_at"])
     return c
 
 def drive(call, agent, emit, *, clock=time.monotonic_ns, wall=lambda:time.time_ns()//1000000,
           sleep=time.sleep):
-    """Call native tools only. call(name,args,timeout_seconds) returns structuredContent.
-    The bridge MUST enforce a hard timeout and never retry an effectful call.
+    """Only a one-shot NativeCaller is accepted; results are provisional until
+    independent receipt/outbox verification. No local timeout proves remote stop.
     Caller must independently establish empty initial claim before invoking.
-    Fresh namespace; fixed job IDs are never reused in that namespace.
     """
-    need(safe_id(agent))
+    need(isinstance(call,NativeCaller) and safe_id(agent) and call.namespace["agent"]==agent)
+    call.begin()
+    try:
+        return _drive(call,agent,emit,clock=clock,wall=wall,sleep=sleep)
+    except BaseException:
+        call.abort_sequence()
+        raise
+    finally:
+        call.seal()
+
+def _drive(call,agent,emit,*,clock,wall,sleep):
     start=clock()
     end=start+27_000_000_000  # conservative caller bound, starts BEFORE open enqueue
     wall_end=wall()+27000
@@ -102,14 +125,19 @@ def drive(call, agent, emit, *, clock=time.monotonic_ns, wall=lambda:time.time_n
         begin=clock()
         need(count<256 and begin<end and wall()<wall_end)
         count+=1
-        value=call(name,args,min(2.0,(end-begin)/1e9))
+        # Reserve three seconds for Close; failure is a cleanup gate, not a retry.
+        cutoff=end if args["job_id"]=="close" else end-3_000_000_000
+        need(begin<cutoff)
+        value,row=call.invoke(name,args,min(2.0,(cutoff-begin)/1e9))
         finish=clock()
         need(begin<=finish<end and wall()<wall_end)
         # Bridge must return only the documented structured result; no headers/tokens.
         need(type(value) is dict and len(json.dumps(value,allow_nan=False).encode())<=65536)
-        emit(dict(name=name,args=args,result=value,start_ns=begin,end_ns=finish))
+        emit(row)
         return value
     sid=None
+    leases=set()
+    fence=0
     for verb in JOBS:
         args=dict(agent_id=agent,job_id=verb,request_id="req-"+verb,
                   deadline=wall_end,**fields(verb,sid))
@@ -121,6 +149,9 @@ def drive(call, agent, emit, *, clock=time.monotonic_ns, wall=lambda:time.time_n
                  status["state"] in ("queued","leased","running","succeeded"))
             c=validate_result(invoke("llmd_job_result",ids),agent,verb)
             if c is not None:
+                l=c["lease"]
+                need(l["lease_id"] not in leases and l["fencing_token"]>fence)
+                leases.add(l["lease_id"]); fence=l["fencing_token"]
                 sid=result_value(verb,c["body"]["value"],sid)
                 break
             sleep(.12)
@@ -181,13 +212,18 @@ def verify_hosted(out, client_db, config):
     need([t["request_id"] for t in times]==[r["original"]["request_id"] for r in committed])
     need([t["mono_ns"] for t in times]==sorted(t["mono_ns"] for t in times))
     rows=read_log(out/"driver.jsonl")
+    need(rows==verify_native_transcript(out,config))
     idx=0
     prior=0
     first=None
     sid=None
     records=[]
+    leases=set()
+    fence=0
+    deadline=None
     def next_call(name,args):
         nonlocal idx,prior,first
+        need(idx<len(rows))
         x=rows[idx]; idx+=1
         need(set(x)=={"name","args","result","start_ns","end_ns"} and
              x["name"]==name and x["args"]==args and type(x["start_ns"]) is int and
@@ -197,12 +233,15 @@ def verify_hosted(out, client_db, config):
         need(prior-first<27_000_000_000)
         return x["result"]
     with closing(db(client_db)) as conn:
+        conn.execute("BEGIN")
         for verb,j,rec,t in zip(JOBS,b["jobs"],committed,times,strict=True):
             req=j["request"]
             args=dict(agent_id=agent,job_id=verb,request_id="req-"+verb,deadline=req["deadline"],**fields(verb,sid))
             need(type(req["deadline"]) is int and req=={"protocol_version":{"major":0,"minor":2},
                  "agent_id":agent,"job_id":verb,"request_id":"req-"+verb,"deadline":args["deadline"],
                  "operation":{"kind":"terminal_"+verb,"payload":fields(verb,sid)}})
+            if deadline is None: deadline=req["deadline"]
+            need(req["deadline"]==deadline)
             need(next_call("llmd_terminal_"+verb,args)=={"job_id":verb})
             ids=dict(agent_id=agent,job_id=verb)
             while True:
@@ -212,13 +251,28 @@ def verify_hosted(out, client_db, config):
                 c=validate_result(next_call("llmd_job_result",ids),agent,verb)
                 if c is not None: break
             need(c==j["completion"] and c["lease"]==j["lease"])
+            l=c["lease"]
+            need(l["lease_id"] not in leases and l["fencing_token"]>fence
+                 and l["expires_at"]<=req["deadline"])
+            leases.add(l["lease_id"]); fence=l["fencing_token"]
+            # Original leased request (not invented Read response session_id).
+            claim=[x["rec"] for x in b["receipts"] if
+                   x["rec"]["original"]["payload"]["route"]=="claim" and
+                   x["rec"]["reply"]["payload"]["payload"]["jobs"]==[dict(request=req,lease=l)]]
+            need(len(claim)==1)
+            local=conn.execute("SELECT actor,intent,lease,recovered FROM jobs WHERE id=?",(verb,)).fetchone()
+            need(local is not None and local[0]==actor and decode(local[1])==dict(request=req,lease=l)
+                 and decode(local[2])==l and local[3]==0)
             sid=result_value(verb,c["body"]["value"],sid)
             original=rec["original"]
             need(original["agent_id"]==agent and original["payload"]=={"route":"complete","payload":c})
             need(rec["reply"]["agent_id"]==agent and rec["reply"]["request_id"]==original["request_id"]
                  and rec["reply"]["payload"]=={"route":"complete","payload":{"accepted":True}})
-            stored=conn.execute("SELECT receipt FROM outbox WHERE id=?",(original["request_id"],)).fetchone()
-            need(stored is not None and decode(stored[0])==rec)
+            stored=conn.execute("SELECT receipt,request,job,actor,attempted,quarantined FROM outbox WHERE id=?",(original["request_id"],)).fetchone()
+            need(stored is not None and decode(stored[0])==rec and decode(stored[1])==original
+                 and stored[2:]==(verb,actor,1,0))
+            duplicates=conn.execute("SELECT request FROM outbox WHERE job=?",(verb,)).fetchall()
+            need(sum(decode(x[0])["payload"]["route"]=="complete" for x in duplicates)==1)
             records.append(dict(request=dict(original,payload=c),receipt=rec,mono_ns=t["mono_ns"]))
     need(idx==len(rows))
     session=b["session"]
