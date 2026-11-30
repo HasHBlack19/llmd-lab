@@ -43,7 +43,7 @@ jobs:
         working-directory: llmd
         run: |
           set -euo pipefail
-          cargo +1.93.1 build --release --locked --offline --bin llmd-client
+          cargo +1.93.1 build --release --locked --offline --bin llmd-client --bin llmd-cli
           out="$RUNNER_TEMP/llmd-release"
           mkdir -p "$out"
           install -m0755 target/release/llmd-client "$out/llmd-client"
@@ -57,6 +57,28 @@ jobs:
         with:
           name: llmd-client-linux-x64-${{ github.sha }}
           path: ${{ runner.temp }}/llmd-release/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Prepare separate MCP acceptance release
+        if: github.event_name != 'pull_request'
+        working-directory: llmd
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/llmd-mcp-release"
+          mkdir -p "$out"
+          install -m0755 target/release/llmd-cli "$out/llmd-cli"
+          git rev-parse HEAD > "$out/source-commit.txt"
+          rustc +1.93.1 --version > "$out/toolchain.txt"
+          cd "$out"
+          sha256sum llmd-cli > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload separate MCP acceptance binary
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: llmd-cli-mcp-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/llmd-mcp-release/
           if-no-files-found: error
           retention-days: 7
       - name: Broker and simulator tests

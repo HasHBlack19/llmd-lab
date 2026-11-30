@@ -105,6 +105,7 @@ pub trait DecisionAudit: Send + Sync {
 struct State {
     operations: Vec<w::Operation>,
     seen: Vec<w::LeasedJob>,
+    ordered_confirmed: Option<usize>,
     revoked: bool,
 }
 
@@ -148,12 +149,47 @@ impl<'a> LocalPolicy<'a> {
             state: Mutex::new(State {
                 operations: config.operations,
                 seen: Vec::new(),
+                ordered_confirmed: None,
                 revoked: false,
             }),
             clock,
             audit,
             control,
         })
+    }
+
+    /// Trusted one-session acceptance only. The scheduler must positively
+    /// complete each tick before the next exact operation may be authorized.
+    pub(crate) fn with_ordered_acceptance(mut self) -> Result<Self> {
+        let state = self.state.get_mut().map_err(|_| E::Unavailable)?;
+        if self.max_jobs != 5
+            || self.live.is_some()
+            || state.operations.len() != 1
+            || !matches!(state.operations[0], w::Operation::TerminalOpen { .. })
+            || !state.seen.is_empty()
+        {
+            return Err(E::Forbidden.into());
+        }
+        state.ordered_confirmed = Some(0);
+        Ok(self)
+    }
+
+    /// Called only after a successful, correlated Scheduler tick. An idle
+    /// poll, queued identifier, or uncertain outcome never advances admission.
+    pub(crate) fn confirm_ordered_completion(&self, count: usize) -> Result<()> {
+        self.control.check()?;
+        let mut state = self.state.lock().map_err(|_| E::Unavailable)?;
+        let previous = state.ordered_confirmed.ok_or(E::Forbidden)?;
+        if state.revoked
+            || self.clock.now() >= self.expires_at
+            || count != previous + 1
+            || count != state.seen.len()
+            || count > self.max_jobs
+        {
+            return Err(E::Conflict.into());
+        }
+        state.ordered_confirmed = Some(count);
+        Ok(())
     }
 
     /// Explicit trusted composition only. The JSON parser never installs this
@@ -267,6 +303,18 @@ impl<'a> LocalPolicy<'a> {
             || (self.live.is_some() && terminal_handle_operation(&job.request.operation))
         {
             return Err(E::Forbidden.into());
+        }
+        if let Some(confirmed) = state.ordered_confirmed {
+            if state.operations.get(confirmed) != Some(&job.request.operation)
+                || state.seen.len() < confirmed
+                || state.seen.len() > confirmed + 1
+                || (state.seen.len() == confirmed + 1 && state.seen.get(confirmed) != Some(job))
+                || state.seen[..confirmed]
+                    .iter()
+                    .any(|previous| previous.request.job_id == job.request.job_id)
+            {
+                return Err(E::Forbidden.into());
+            }
         }
         if let Some(previous) = state
             .seen

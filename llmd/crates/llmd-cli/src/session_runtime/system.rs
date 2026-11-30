@@ -37,7 +37,7 @@ use llmd_transport::{Credentials, HttpsTransport};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -388,6 +388,40 @@ impl DecisionAudit for Audit {
 /// Fixed loopback acceptance using the existing single grant owner. No live
 /// operation, generic script, admin, remote endpoint, raw PTY or synthetic proof.
 pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
+    run_bounded(root, reviewed_sha, AcceptanceMode::A03)
+}
+
+/// Explicit local selector, same reviewed broker and same scheduler. No MCP
+/// server or operation generator exists in this client.
+pub fn run_mcp_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
+    run_bounded(root, reviewed_sha, AcceptanceMode::Mcp)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcceptanceMode {
+    A03,
+    Mcp,
+}
+
+impl AcceptanceMode {
+    fn expected(self) -> u16 {
+        match self {
+            Self::A03 => 10,
+            Self::Mcp => 5,
+        }
+    }
+}
+
+fn fixed_open() -> Result<w::Operation> {
+    Ok(w::Operation::TerminalOpen {
+        profile_id: RequestId::new("personal-shell")?,
+        rows: 24,
+        cols: 80,
+        ttl_ms: 30_000,
+    })
+}
+
+fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<u16> {
     let acceptance = SessionAcceptance::load(reviewed_sha)?;
     let ipc = SessionIpc::reviewed(acceptance.broker_pid)?;
     let (boot, broker) = ipc.identity()?;
@@ -403,6 +437,7 @@ pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
         "session-real.sqlite-shm",
     ] {
         match fs::symlink_metadata(root.join(name)) {
+            Ok(_) if mode == AcceptanceMode::Mcp => return Err(E::Conflict.into()),
             Ok(m)
                 if m.is_file()
                     && m.uid() == acceptance.agent_uid
@@ -411,6 +446,17 @@ pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             _ => return Err(E::Forbidden.into()),
         }
+    }
+    // A new MCP trial must never replay an uncertain previous trial. Preserve
+    // its database for independent review. create_new also rejects concurrent
+    // launches sharing this private state directory.
+    if mode == AcceptanceMode::Mcp {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("session-real.sqlite"))
+            .map_err(|_| E::Conflict)?;
     }
     let store = SqliteStoreV2::open(root.join("session-real.sqlite"), agent(), clock.clone())?;
     let transport = HttpsTransport::new_tls_fixture(
@@ -459,13 +505,8 @@ pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
             agent: agent(),
             server_port: acceptance.port,
             expires_at: acceptance.expires_at,
-            max_jobs: 10,
-            operations: vec![w::Operation::TerminalOpen {
-                profile_id: RequestId::new("personal-shell")?,
-                rows: 24,
-                cols: 80,
-                ttl_ms: 30_000,
-            }],
+            max_jobs: mode.expected(),
+            operations: vec![fixed_open()?],
         },
         &agent(),
         acceptance.port,
@@ -473,6 +514,11 @@ pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
         &Audit,
         control.clone(),
     )?;
+    let policy = if mode == AcceptanceMode::Mcp {
+        policy.with_ordered_acceptance()?
+    } else {
+        policy
+    };
     let watchdog = SessionProvider::explicit(ipc);
     let route = SystemRoute {
         route: BorrowedSessionRoute::new(Provider {
@@ -545,16 +591,28 @@ pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
                 acceptance.current()?;
                 control.check()?;
                 match tokio::time::timeout_at(end, scheduler.tick()).await {
-                    Ok(Ok(Tick::Completed)) => count += 1,
-                    Ok(Ok(Tick::Idle)) if count == 10 => break,
+                    Ok(Ok(Tick::Completed)) => {
+                        count += 1;
+                        if mode == AcceptanceMode::Mcp {
+                            policy.confirm_ordered_completion(usize::from(count))?;
+                        }
+                    }
+                    Ok(Ok(Tick::Idle)) if count == mode.expected() => break,
                     Ok(Ok(Tick::Idle)) => (),
                     Ok(Err(error)) => return Err(error),
                     Err(_) => return Err(E::UnknownOutcome.into()),
                 }
-                if count > 10 || tokio::time::Instant::now() >= end {
+                if count > mode.expected() || tokio::time::Instant::now() >= end {
                     return Err(E::UnknownOutcome.into());
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if mode == AcceptanceMode::Mcp {
+                acceptance.current()?;
+                control.check()?;
+                if route.binding.lock().map_err(|_| E::Unavailable)?.is_some() {
+                    return Err(E::UnknownOutcome.into());
+                }
             }
             if !store.claim_ready(actor(), agent()).await?
                 || !store.pending_mutations(1).await?.is_empty()
@@ -568,7 +626,11 @@ pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
         let worker_result = worker.join().map_err(|_| E::UnknownOutcome);
         if result.is_err() || !matches!(&worker_result, Ok(Ok(()))) {
             control.disable();
-            let _ = runtime.block_on(scheduler.shutdown_sessions());
+            let cleanup = runtime.block_on(scheduler.shutdown_sessions());
+            if mode == AcceptanceMode::Mcp && cleanup.is_err() {
+                eprintln!("MCP acceptance cleanup uncertain; independent stop proof required");
+                return Err(E::UnknownOutcome.into());
+            }
         }
         let count = result?;
         worker_result??;
@@ -635,6 +697,110 @@ mod tests {
         ] {
             assert!(validate_acceptance_read(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn mcp_admission_requires_exact_order_and_confirmed_ticks() {
+        use llmd_agent::{v2::LocalPolicyV2, Clock};
+        use llmd_protocol::{JobId, LeaseId};
+        use std::sync::atomic::AtomicU64;
+
+        struct TestClock(AtomicU64);
+        impl Clock for TestClock {
+            fn now(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let clock = TestClock(AtomicU64::new(1));
+        let policy = LocalPolicy::new(
+            PolicyConfig {
+                actor: actor(),
+                agent: agent(),
+                server_port: 12345,
+                expires_at: 100,
+                max_jobs: AcceptanceMode::Mcp.expected(),
+                operations: vec![fixed_open().unwrap()],
+            },
+            &agent(),
+            12345,
+            &clock,
+            &Audit,
+            Control::enabled_for_offline(),
+        )
+        .unwrap()
+        .with_ordered_acceptance()
+        .unwrap();
+        let job = |id: &str, operation| w::LeasedJob {
+            request: w::Request {
+                protocol_version: w::VERSION,
+                request_id: RequestId::new(id).unwrap(),
+                agent_id: agent(),
+                job_id: JobId::new(id).unwrap(),
+                deadline: 90,
+                operation,
+            },
+            lease: w::Lease {
+                lease_id: LeaseId::new(id).unwrap(),
+                fencing_token: 1,
+                expires_at: 80,
+            },
+        };
+        let open = job("open", fixed_open().unwrap());
+        let ops = acceptance_operations(&RequestId::new("scope").unwrap()).unwrap();
+        let write = job("write", ops[0].clone());
+        // Empty polls cannot manufacture a completed admission.
+        assert!(policy.confirm_ordered_completion(1).is_err());
+        assert!(policy.authorize(&actor(), &write).is_err());
+        assert!(policy
+            .authorize(&RequestId::new("other").unwrap(), &open)
+            .is_err());
+        assert!(policy.authorize(&actor(), &open).is_ok());
+        assert!(policy.authorize(&actor(), &open).is_ok()); // checkpoint
+        for op in &ops {
+            policy.approve_owned_handle(op.clone()).unwrap();
+        }
+        assert!(policy.authorize(&actor(), &write).is_err());
+        assert!(policy
+            .authorize(&actor(), &job("another-open", fixed_open().unwrap()))
+            .is_err());
+        policy.confirm_ordered_completion(1).unwrap();
+        assert!(policy.authorize(&actor(), &open).is_err());
+        assert!(policy
+            .authorize(&actor(), &job("early-close", ops[3].clone()))
+            .is_err());
+        assert!(policy
+            .authorize(
+                &actor(),
+                &job(
+                    "wrong-data",
+                    w::Operation::TerminalWrite {
+                        session_id: RequestId::new("scope").unwrap(),
+                        write_id: RequestId::new("write-fixed").unwrap(),
+                        data: w::Data::Hex("00".into()),
+                    }
+                ),
+            )
+            .is_err());
+        for (i, op) in ops.into_iter().enumerate() {
+            let id = format!("step-{i}");
+            let current = job(&id, op);
+            assert!(policy.authorize(&actor(), &current).is_ok());
+            assert!(policy
+                .authorize(&actor(), &job("retry", current.request.operation.clone()))
+                .is_err());
+            if i == 0 {
+                clock.0.store(80, Ordering::Relaxed);
+                assert!(policy.authorize(&actor(), &current).is_err());
+                clock.0.store(1, Ordering::Relaxed);
+            }
+            policy.confirm_ordered_completion(i + 2).unwrap();
+            assert!(policy.authorize(&actor(), &current).is_err());
+        }
+        assert!(policy.authorize(&actor(), &open).is_err());
+        assert!(policy.confirm_ordered_completion(6).is_err());
+        assert_eq!(AcceptanceMode::A03.expected(), 10);
+        assert!(run_mcp_acceptance(Path::new("/nonexistent"), "not-a-sha").is_err());
     }
 
     #[test]
