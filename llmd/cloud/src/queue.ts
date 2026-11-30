@@ -40,6 +40,8 @@ type Authority={operator:string,device:string};
 // Only trusted local construction may supply this seam. Implementations must
 // fence both generations inside the same atomic transaction as the snapshot.
 export interface RealFence extends SnapshotStore {
+  // Optional ONLY for hosted fixed-real authority. Legacy local fence unchanged.
+  readonly fixedPrincipal?: Readonly<{agent:string,actor:string,epoch:string}>;
   current(agent:string,role:Principal["role"]):string|null;
   generation(p:Principal):string|null;
   casFenced(agent:string,rev:number,next:Snapshot,authority:Authority):Promise<boolean>;
@@ -104,9 +106,10 @@ export class Queue{
   private readonly generationPrincipals=new Map<string,WeakRef<Principal>>();
   private readonly uncertain=new Set<string>();
   private readonly observedNow=new Map<string,number>();
-  constructor(private store:SnapshotStore,private clock:()=>number,private valid:(p:Principal)=>boolean,private fixtureTerminal=false,private fixtureLive=false,private real?:RealFence){if(real&&(!fixtureTerminal||fixtureLive||store!==real))fail("internal");if(store.syntheticEpoch!==undefined&&(fixtureTerminal||fixtureLive||real||store.retainedCapacity))fail("internal");this.epoch=store.syntheticEpoch===undefined?randomUUID():id(store.syntheticEpoch);}
+  constructor(private store:SnapshotStore,private clock:()=>number,private valid:(p:Principal)=>boolean,private fixtureTerminal=false,private fixtureLive=false,private real?:RealFence){if(real&&(!fixtureTerminal||fixtureLive||store!==real))fail("internal");if(store.syntheticEpoch!==undefined&&(fixtureTerminal||fixtureLive||real||store.retainedCapacity))fail("internal");this.epoch=real?.fixedPrincipal?id(real.fixedPrincipal.epoch):store.syntheticEpoch===undefined?randomUUID():id(store.syntheticEpoch);}
   private get limits():Limits{return this.store.retainedCapacity===true?RETAINED_LIMITS:LEGACY_LIMITS;}
   private generation(p:Principal):string {
+    if(this.real?.fixedPrincipal){const g=this.real.generation(p);if(!g)fail("unauthorized");return id(g);}
     let g=this.generations.get(p);if(!g){
       // Reap revoked/collected fixture generations; an active session retains the
       // immutable generation string in storage, so a missing principal fails closed.
@@ -118,7 +121,9 @@ export class Queue{
     const x=s.session;if(!x||!live(s))return;
     const principal=this.generationPrincipals.get(x.deviceGeneration)?.deref();
     const end=sessionEnd(x);
-    if(!this.fixtureTerminal||(x.mode==="live"&&!this.fixtureLive)||x.epoch!==this.epoch||!principal||this.generations.get(principal)!==x.deviceGeneration||!this.valid(principal)||this.uncertain.has(principal.agent)
+    const fixed=this.real?.fixedPrincipal;
+    const generationValid=fixed?x.actor===fixed.actor&&this.real!.current(fixed.agent,"device")===x.deviceGeneration&&!this.uncertain.has(fixed.agent):!!principal&&this.generations.get(principal)===x.deviceGeneration&&this.valid(principal)&&!this.uncertain.has(principal.agent);
+    if(!this.fixtureTerminal||(x.mode==="live"&&!this.fixtureLive)||x.epoch!==this.epoch||!generationValid
       ||!s.hb||s.hb.epoch!==this.epoch||s.hb.deviceGeneration!==x.deviceGeneration||!s.hb.p.accepting||now-s.hb.at>=30000
       ||(x.mode==="live"&&!s.hb.p.capabilities.includes("terminal_open_live"))
       ||(x.state==="opening"&&now>=x.openingLease.expires_at)
@@ -140,12 +145,13 @@ export class Queue{
       const {rev,data}=await this.store.read(p.agent);
       if(!this.valid(p))fail("unauthorized");
       const s=structuredClone(data);
-      if(s.siteEpoch!==undefined&&s.siteEpoch!==this.store.syntheticEpoch)fail("forbidden");
+      if(s.siteEpoch!==undefined&&s.siteEpoch!==(this.real?.fixedPrincipal?.epoch??this.store.syntheticEpoch))fail("forbidden");
       if(this.store.syntheticEpoch!==undefined&&(s.session||s.realAuthority||s.jobs.some(j=>isTerminal(j.request.operation))))fail("forbidden");
       migrateSession(s);
       let authority:Authority|undefined;
       if(this.real){
-        if(p.actor!=="actor-a"||p.agent!=="device-a")fail("forbidden");
+        const fixed=this.real.fixedPrincipal??{actor:"actor-a",agent:"device-a"};
+        if(p.actor!==fixed.actor||p.agent!==fixed.agent)fail("forbidden");
         const operator=this.real.current(p.agent,"operator"),device=this.real.current(p.agent,"device");
         if(!operator||!device)fail("unauthorized");
         authority={operator,device};
