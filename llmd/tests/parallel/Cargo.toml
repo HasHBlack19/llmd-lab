@@ -1,0 +1,19 @@
+[package]
+name = "llmd-contract-driver"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93.1"
+publish = false
+
+[dependencies]
+llmd-protocol = { path = "../../crates/llmd-protocol" }
+llmd-security = { path = "../../crates/llmd-security" }
+llmd-agent = { path = "../../crates/llmd-agent" }
+serde_json = "=1.0.145"
+
+[[bin]]
+name = "llmd-baseline-bench"
+path = "../../benchmarks/baseline.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

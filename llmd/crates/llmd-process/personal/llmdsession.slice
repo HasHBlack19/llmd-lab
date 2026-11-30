@@ -1,0 +1,7 @@
+[Unit]
+Description=Exclusive LLMD ordinary session slice
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+MemorySwapMax=0

@@ -1,0 +1,656 @@
+//! Explicit bounded local acceptance. Physical containment remains unverified.
+use super::{heartbeat::Heartbeats, OpeningReceipts};
+use crate::{
+    admin::session_policy::{OrdinaryConfig, OrdinaryLifetime, OrdinaryPolicy},
+    fixture_runtime::{actor, agent, private_root, RandomIds, WallClock},
+    local::{DecisionAudit, DecisionEvent, LocalPolicy, PolicyConfig},
+    personal_runtime::SessionAcceptance,
+};
+use llmd_agent::{
+    scheduler::{
+        session_runtime::{HeartbeatFeed, SessionRoute},
+        Dependencies, Scheduler, Tick,
+    },
+    session::{
+        OperationPermit, SessionAdmission, SessionBinding, SessionObservation, SessionState,
+        SessionStore, WatchdogState,
+    },
+    v2::{AuthorizedIntent, DurableStoreV2},
+    BoxFuture,
+};
+use llmd_process::{
+    session::{IndependentBroker, SessionProvider},
+    session_ipc::SessionIpc,
+    v2::{OwnedIo, Profile, Spec},
+    Limits,
+};
+use llmd_protocol::{v2 as w, ErrorCode as E, RequestId, Result};
+use llmd_security::Control;
+use llmd_store::v2::SqliteStoreV2;
+use llmd_terminal::linux_pty::{
+    session_adapter::{
+        BorrowedSessionRoute, BoundIo, ReadStatus, SessionIo, TerminalSessionProvider,
+    },
+    Master,
+};
+use llmd_transport::{Credentials, HttpsTransport};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+struct MediatedIo(SessionIpc);
+
+impl SessionIo for MediatedIo {
+    fn read(&mut self, _: &mut [u8]) -> Result<ReadStatus> {
+        Err(E::Forbidden.into())
+    }
+
+    fn write_once(&mut self, _: &[u8]) -> Result<usize> {
+        Err(E::Forbidden.into())
+    }
+
+    fn resize(&mut self, _: u16, _: u16) -> Result<()> {
+        Err(E::Forbidden.into())
+    }
+
+    fn confirmed_effect<'a>(
+        &'a mut self,
+        permit: &'a mut OperationPermit<'_, '_, '_>,
+    ) -> BoxFuture<'a, w::OperationResult> {
+        Box::pin(async move {
+            // IPC has already authenticated the peer and correlated the exact
+            // request/job/lease/fence. Reject incomplete read evidence before
+            // the borrowed route or scheduler can durably finish the effect.
+            let result = self.0.effect(permit).await?;
+            if matches!(
+                &permit.job().request.operation,
+                w::Operation::TerminalRead { .. }
+            ) {
+                validate_acceptance_read(&result)?;
+            }
+            Ok(result)
+        })
+    }
+}
+
+struct Provider {
+    ipc: SessionIpc,
+    limits: Limits,
+}
+
+impl TerminalSessionProvider for Provider {
+    type Io = MediatedIo;
+
+    fn prepare<'a>(
+        &'a self,
+        intent: &'a AuthorizedIntent<'_>,
+        binding: &'a SessionBinding,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            intent.checkpoint()?;
+            if intent.actor() != &binding.actor || intent.job() != &binding.opening {
+                return Err(E::Forbidden.into());
+            }
+            let (profile_id, rows, cols, launch_ms) = match &intent.job().request.operation {
+                w::Operation::TerminalOpen {
+                    profile_id,
+                    rows,
+                    cols,
+                    ttl_ms,
+                } => (profile_id, rows, cols, *ttl_ms),
+                w::Operation::TerminalOpenLive {
+                    profile_id,
+                    rows,
+                    cols,
+                } => {
+                    let end = binding.lifetime.limit(
+                        intent
+                            .job()
+                            .request
+                            .deadline
+                            .min(intent.job().lease.expires_at),
+                    );
+                    (
+                        profile_id,
+                        rows,
+                        cols,
+                        end.checked_sub(binding.issued_wall_ms).ok_or(E::Expired)?,
+                    )
+                }
+                _ => return Err(E::Forbidden.into()),
+            };
+            if profile_id.as_str() != "personal-shell" || launch_ms > self.limits.runtime_ms {
+                return Err(E::Forbidden.into());
+            }
+            let spec = Spec::new(
+                Profile::Terminal {
+                    id: profile_id.clone(),
+                    rows: *rows,
+                    cols: *cols,
+                },
+                Limits {
+                    runtime_ms: launch_ms,
+                    ..self.limits
+                },
+            )?;
+            let observed = self.ipc.prepare(binding, &spec).await?;
+            if observed.binding != *binding || observed.state != WatchdogState::Prepared {
+                return Err(E::UnknownOutcome.into());
+            }
+            intent.checkpoint()
+        })
+    }
+
+    fn start<'a>(
+        &'a self,
+        intent: &'a AuthorizedIntent<'_>,
+        binding: &'a SessionBinding,
+    ) -> BoxFuture<'a, BoundIo<Self::Io>> {
+        Box::pin(async move {
+            intent.checkpoint()?;
+            if intent.actor() != &binding.actor || intent.job() != &binding.opening {
+                return Err(E::Forbidden.into());
+            }
+            let OwnedIo::Terminal { master } = self.ipc.start(binding).await? else {
+                return Err(E::UnknownOutcome.into());
+            };
+            // Compatibility descriptor is detached from the inner terminal.
+            // Validate and immediately close it; never issue raw I/O.
+            drop(Master::from_owned(master.into())?);
+            let observed = self.ipc.observe(binding).await?;
+            if observed.binding != *binding || observed.state != WatchdogState::Running {
+                return Err(E::UnknownOutcome.into());
+            }
+            intent.checkpoint()?;
+            Ok(BoundIo {
+                binding: binding.clone(),
+                io: MediatedIo(self.ipc),
+            })
+        })
+    }
+}
+
+/// Existing mediated route, selected only by protected local acceptance.
+pub struct SystemRoute<'a> {
+    route: BorrowedSessionRoute<Provider>,
+    feed: &'a Heartbeats<'a>,
+    store: &'a dyn SessionStore,
+    binding: Mutex<Option<SessionBinding>>,
+    ipc: SessionIpc,
+    policy: &'a LocalPolicy<'a>,
+    acceptance: &'a SessionAcceptance,
+}
+
+impl SystemRoute<'_> {
+    fn forward(&self, binding: &SessionBinding) -> Result<()> {
+        let result = (|| {
+            self.acceptance.current()?;
+            let (seq, receipt, mono_end, wall_end) = self.feed.authority(binding)?;
+            self.ipc
+                .accepted_control(binding, seq, &self.feed.actor, &receipt, mono_end, wall_end)
+        })();
+        if result.is_err() {
+            // The independent supervisor and broker stop the exact binding.
+            // Never retry AUTH or allow a later receipt to resurrect it.
+            self.feed.control.disable();
+        }
+        result
+    }
+}
+
+impl HeartbeatFeed for SystemRoute<'_> {
+    fn accepted(
+        &self,
+        actor: &RequestId,
+        receipt: &w::Receipt,
+        started: &SessionObservation,
+        finished: &SessionObservation,
+    ) -> Result<()> {
+        self.feed.accepted(actor, receipt, started, finished)?;
+        let binding = self.binding.lock().map_err(|_| E::Unavailable)?;
+        if let Some(b) = binding.as_ref() {
+            self.forward(b)?;
+        }
+        Ok(())
+    }
+}
+
+impl SessionRoute for SystemRoute<'_> {
+    fn prepare<'a>(
+        &'a self,
+        intent: &'a AuthorizedIntent<'_>,
+        binding: &'a SessionBinding,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.acceptance.current()?;
+            if !matches!(
+                binding.lifetime,
+                llmd_agent::session::SessionLifetime::Bounded(_)
+            ) {
+                return Err(E::Forbidden.into());
+            }
+            self.route.prepare(intent, binding).await?;
+            {
+                let mut slot = self.binding.lock().map_err(|_| E::Unavailable)?;
+                if slot.is_some() {
+                    return Err(E::Conflict.into());
+                }
+                *slot = Some(binding.clone());
+            }
+            // BIND precedes AUTH, AUTH precedes the grant's ARM.
+            self.forward(binding)
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        intent: &'a AuthorizedIntent<'_>,
+        binding: &'a SessionBinding,
+    ) -> BoxFuture<'a, ()> {
+        self.route.launch(intent, binding)
+    }
+
+    fn durable_handoff<'a>(&'a self, binding: &'a SessionBinding) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let record = self.store.lookup(binding).await?;
+            record.validate()?;
+            if record.binding != *binding || record.state != SessionState::LivePendingAck {
+                return Err(E::Conflict.into());
+            }
+            self.acceptance.current()?;
+            self.ipc
+                .durable_handoff(binding, self.feed.next(binding)?)?;
+            for operation in acceptance_operations(&binding.session_id)? {
+                self.policy.approve_owned_handle(operation)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn release_stopped<'a>(
+        &'a self,
+        binding: &'a SessionBinding,
+        store: &'a dyn SessionStore,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if !std::ptr::addr_eq(store, self.store) {
+                return Err(E::Forbidden.into());
+            }
+            self.route.release_stopped(binding, self.store).await?;
+            let mut slot = self.binding.lock().map_err(|_| E::Unavailable)?;
+            if slot.as_ref() != Some(binding) {
+                return Err(E::Conflict.into());
+            }
+            *slot = None;
+            Ok(())
+        })
+    }
+
+    fn action<'a>(
+        &'a self,
+        permit: &'a mut OperationPermit<'_, '_, '_>,
+    ) -> BoxFuture<'a, w::OperationResult> {
+        Box::pin(async move {
+            self.acceptance.current()?;
+            self.route.action(permit).await
+        })
+    }
+}
+
+pub fn activation_preflight(reviewed_sha: &str) -> Result<()> {
+    let c = SessionAcceptance::load(reviewed_sha)?;
+    let (boot, broker) = SessionIpc::reviewed(c.broker_pid)?.identity()?;
+    if boot.as_str() != c.boot || broker.as_str() != c.broker {
+        return Err(E::Forbidden.into());
+    }
+    Ok(())
+}
+
+// Only the fixed real acceptance route uses this stronger output oracle.
+fn validate_acceptance_read(result: &w::OperationResult) -> Result<()> {
+    let w::OperationResult::TerminalRead(read) = result else {
+        return Err(E::UnknownOutcome.into());
+    };
+    let w::Data::Hex(encoded) = &read.data else {
+        return Err(E::UnknownOutcome.into());
+    };
+    if read.cursor != 0
+        || read.eof
+        || encoded.is_empty()
+        || encoded.len() > 512
+        || !encoded.len().is_multiple_of(2)
+        || read.next_cursor != (encoded.len() / 2) as u64
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(E::UnknownOutcome.into());
+    }
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).map_err(|_| E::UnknownOutcome.into()))
+        .collect::<Result<Vec<_>>>()?;
+    if !bytes.windows(8).any(|w| w == b"LLMD_OK\n")
+        && !bytes.windows(9).any(|w| w == b"LLMD_OK\r\n")
+    {
+        return Err(E::UnknownOutcome.into());
+    }
+    Ok(())
+}
+
+const WRITE_HEX: &str = "7072696e746620274c4c4d445f25735c6e27204f4b0a";
+
+fn acceptance_operations(sid: &RequestId) -> Result<[w::Operation; 4]> {
+    Ok([
+        w::Operation::TerminalWrite {
+            session_id: sid.clone(),
+            write_id: RequestId::new("write-fixed")?,
+            data: w::Data::Hex(WRITE_HEX.into()),
+        },
+        w::Operation::TerminalRead {
+            session_id: sid.clone(),
+            cursor: 0,
+            max_bytes: 256,
+        },
+        w::Operation::TerminalResize {
+            session_id: sid.clone(),
+            rows: 30,
+            cols: 90,
+        },
+        w::Operation::TerminalClose {
+            session_id: sid.clone(),
+        },
+    ])
+}
+
+struct Audit;
+impl DecisionAudit for Audit {
+    fn record(&self, event: DecisionEvent<'_>) -> Result<()> {
+        writeln!(
+            std::io::stderr().lock(),
+            "session-acceptance at={} decision={:?} rejection={:?}",
+            event.at,
+            event.decision,
+            event.rejection
+        )
+        .map_err(|_| E::Unavailable.into())
+    }
+}
+
+/// Fixed loopback acceptance using the existing single grant owner. No live
+/// operation, generic script, admin, remote endpoint, raw PTY or synthetic proof.
+pub fn run_acceptance(root: &Path, reviewed_sha: &str) -> Result<u16> {
+    let acceptance = SessionAcceptance::load(reviewed_sha)?;
+    let ipc = SessionIpc::reviewed(acceptance.broker_pid)?;
+    let (boot, broker) = ipc.identity()?;
+    if boot.as_str() != acceptance.boot || broker.as_str() != acceptance.broker {
+        return Err(E::Forbidden.into());
+    }
+    let root = private_root(root)?;
+    let clock = Arc::new(WallClock);
+    for name in [
+        "session-real.sqlite",
+        "session-real.sqlite-journal",
+        "session-real.sqlite-wal",
+        "session-real.sqlite-shm",
+    ] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(m)
+                if m.is_file()
+                    && m.uid() == acceptance.agent_uid
+                    && m.nlink() == 1
+                    && m.mode() & 0o077 == 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(E::Forbidden.into()),
+        }
+    }
+    let store = SqliteStoreV2::open(root.join("session-real.sqlite"), agent(), clock.clone())?;
+    let transport = HttpsTransport::new_tls_fixture(
+        &format!("https://127.0.0.1:{}", acceptance.port),
+        agent(),
+        Credentials::new(None, "llmd-test-a")?,
+        clock.clone(),
+        llmd_transport::Limits {
+            connect_ms: 1000,
+            read_ms: 2000,
+            total_ms: 3000,
+            heartbeat_attempts: 1,
+        },
+        &acceptance.ca()?,
+    )?;
+    let control = Control::enabled_for_offline();
+    let env = Heartbeats::new(
+        actor(),
+        agent(),
+        boot,
+        broker,
+        RequestId::new(acceptance.guardian.as_str())?,
+        (clock.as_ref(), &store),
+        control.clone(),
+    );
+    let ordinary = OrdinaryPolicy::new(
+        OrdinaryConfig {
+            actor: actor(),
+            agent: agent(),
+            generation: env.generation.clone(),
+            boot: env.boot.clone(),
+            broker: env.broker.clone(),
+            ordinary_uid: acceptance.session_uid,
+            operator_uid: acceptance.operator_uid,
+            agent_uid: acceptance.agent_uid,
+            lifetime: OrdinaryLifetime::Bounded {
+                expires_at: acceptance.expires_at,
+                max_ttl_ms: 30_000,
+            },
+        },
+        &env,
+    )?;
+    let policy = LocalPolicy::new(
+        PolicyConfig {
+            actor: actor(),
+            agent: agent(),
+            server_port: acceptance.port,
+            expires_at: acceptance.expires_at,
+            max_jobs: 10,
+            operations: vec![w::Operation::TerminalOpen {
+                profile_id: RequestId::new("personal-shell")?,
+                rows: 24,
+                cols: 80,
+                ttl_ms: 30_000,
+            }],
+        },
+        &agent(),
+        acceptance.port,
+        clock.as_ref(),
+        &Audit,
+        control.clone(),
+    )?;
+    let watchdog = SessionProvider::explicit(ipc);
+    let route = SystemRoute {
+        route: BorrowedSessionRoute::new(Provider {
+            ipc,
+            limits: Limits {
+                memory_bytes: 128 * 1024 * 1024,
+                tasks: 16,
+                cpu_millis_per_second: 500,
+                runtime_ms: 30_000,
+            },
+        }),
+        feed: &env,
+        store: &store,
+        binding: Mutex::new(None),
+        ipc,
+        policy: &policy,
+        acceptance: &acceptance,
+    };
+    let ids = RandomIds;
+    let receipts = OpeningReceipts::new(&transport, &store, clock.as_ref(), &ids, actor(), agent());
+    let mut scheduler = Scheduler::new(
+        Dependencies {
+            transport: &transport,
+            store: &store,
+            policy: &policy,
+            clock: clock.as_ref(),
+            ids: &ids,
+        },
+        agent(),
+        actor(),
+        control.clone(),
+    )
+    .with_sessions(
+        SessionAdmission {
+            policy: &ordinary,
+            environment: &env,
+            store: &store,
+            watchdog: &watchdog,
+            receipts: &receipts,
+        },
+        &route,
+    )
+    .with_session_heartbeat(&route);
+    let supervisor = scheduler.session_supervisor().ok_or(E::Unavailable)?;
+    let done = AtomicBool::new(false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| E::Unavailable)?;
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| E::Unavailable)?;
+            while !done.load(Ordering::Acquire) {
+                if let Err(error) = acceptance.current().and_then(|()| supervisor.check()) {
+                    control.disable();
+                    let _ = rt.block_on(supervisor.request_stop());
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        });
+        let result = runtime.block_on(async {
+            let end = tokio::time::Instant::now() + Duration::from_secs(85);
+            let mut count = 0;
+            loop {
+                acceptance.current()?;
+                control.check()?;
+                match tokio::time::timeout_at(end, scheduler.tick()).await {
+                    Ok(Ok(Tick::Completed)) => count += 1,
+                    Ok(Ok(Tick::Idle)) if count == 10 => break,
+                    Ok(Ok(Tick::Idle)) => (),
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(E::UnknownOutcome.into()),
+                }
+                if count > 10 || tokio::time::Instant::now() >= end {
+                    return Err(E::UnknownOutcome.into());
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if !store.claim_ready(actor(), agent()).await?
+                || !store.pending_mutations(1).await?.is_empty()
+                || !store.recover(&agent()).await?.is_empty()
+            {
+                return Err(E::UnknownOutcome.into());
+            }
+            Ok(count)
+        });
+        done.store(true, Ordering::Release);
+        let worker_result = worker.join().map_err(|_| E::UnknownOutcome);
+        if result.is_err() || !matches!(&worker_result, Ok(Ok(()))) {
+            control.disable();
+            let _ = runtime.block_on(scheduler.shutdown_sessions());
+        }
+        let count = result?;
+        worker_result??;
+        Ok(count)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_result(encoded: &str, cursor: u64, next_cursor: u64, eof: bool) -> w::OperationResult {
+        w::OperationResult::TerminalRead(w::TerminalRead {
+            cursor,
+            next_cursor,
+            data: w::Data::Hex(encoded.into()),
+            eof,
+        })
+    }
+
+    #[test]
+    fn real_read_requires_complete_actual_marker() {
+        // Echo followed by fragments accumulated inside the single broker EFFECT.
+        let accumulated = format!("{WRITE_HEX}4c4c4d445f4f4b0d0a");
+        for valid in ["4c4c4d445f4f4b0a", "4c4c4d445f4f4b0d0a", &accumulated] {
+            assert!(validate_acceptance_read(&read_result(
+                valid,
+                0,
+                (valid.len() / 2) as u64,
+                false,
+            ))
+            .is_ok());
+        }
+        let over_cap = format!("{}4c4c4d445f4f4b0a", "00".repeat(249));
+        for invalid in [
+            "",
+            WRITE_HEX,
+            "4c4c4d44",
+            "4c4c4d445f4f4b",
+            "4c4c4d445f4f4b0d",
+            "4C4c4d445f4f4b0a",
+            "4c4c4d445f4f4b0a0",
+            "zz",
+            &over_cap,
+        ] {
+            assert!(validate_acceptance_read(&read_result(
+                invalid,
+                0,
+                (invalid.len() / 2) as u64,
+                false,
+            ))
+            .is_err());
+        }
+        for invalid in [
+            read_result("4c4c4d445f4f4b0a", 1, 9, false),
+            read_result("4c4c4d445f4f4b0a", 0, 7, false),
+            read_result("4c4c4d445f4f4b0a", 0, 8, true),
+            w::OperationResult::TerminalRead(w::TerminalRead {
+                cursor: 0,
+                next_cursor: 8,
+                data: w::Data::Utf8("LLMD_OK\n".into()),
+                eof: false,
+            }),
+        ] {
+            assert!(validate_acceptance_read(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_operations_and_no_ambient_enable() {
+        let ops = acceptance_operations(&RequestId::new("scope").unwrap()).unwrap();
+        assert!(
+            matches!(&ops[0], w::Operation::TerminalWrite { data: w::Data::Hex(bytes), .. } if bytes == WRITE_HEX)
+        );
+        assert!(matches!(
+            &ops[1],
+            w::Operation::TerminalRead {
+                cursor: 0,
+                max_bytes: 256,
+                ..
+            }
+        ));
+        assert!(activation_preflight("not-a-sha").is_err());
+    }
+}

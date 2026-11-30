@@ -1,0 +1,11 @@
+[Unit]
+Description=Explicit LLMD ordinary session broker
+Requires=llmdsession.slice llmd-session-guardian.service
+After=llmdsession.slice llmd-session-guardian.service
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/llmd-personal/session_broker.py serve
+Restart=no

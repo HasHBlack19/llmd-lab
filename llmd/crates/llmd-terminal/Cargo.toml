@@ -1,0 +1,19 @@
+[package]
+name = "llmd-terminal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93.1"
+publish = false
+
+[dependencies]
+llmd-agent = { path = "../llmd-agent" }
+llmd-protocol = { path = "../llmd-protocol" }
+llmd-security = { path = "../llmd-security" }
+serde = { version = "=1.0.228", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.2", features = ["fs", "pty", "termios"] }
+getrandom = "=0.3.4"
+
+[lints.rust]
+unsafe_code = "forbid"

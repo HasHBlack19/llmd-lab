@@ -1,0 +1,19 @@
+[Unit]
+Description=LLMD fixed synthetic fixture broker (disposable environment only)
+Requires=llmdfixture.slice
+After=llmdfixture.slice
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/llmd-fixture/broker.py
+Restart=no
+UMask=0077
+RuntimeDirectory=llmd-fixture
+RuntimeDirectoryMode=0755
+StateDirectory=llmd-fixture
+StateDirectoryMode=0700
+StandardInput=null
+StandardOutput=journal
+StandardError=journal

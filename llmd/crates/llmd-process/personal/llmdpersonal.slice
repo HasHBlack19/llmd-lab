@@ -1,0 +1,7 @@
+[Unit]
+Description=Exclusive LLMD personal VM normal slice
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+MemorySwapMax=0

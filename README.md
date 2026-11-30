@@ -1,7 +1,9 @@
 # LLMD Lab
 
-Public development and isolated integration-test repository for LLMD. Initial snapshot: protocol and security library crates and synthetic contract fixtures. Additional modules are imported only after review.
+Public development and isolated integration-test repository for LLMD.
 
-This repository is not a deployed service. Do not add production credentials, private endpoint configurations, user data, private repository history, or host access tokens. GitHub Actions runs finite project build and test jobs. No production or personal machine access is configured.
+The Rust client workspace, broker, simulator and synthetic test fixtures are imported from reviewed source snapshot `0a6a8cd460b63f17e2da56785323e8fafbe78841`. The 153 imported files match the source Git blob SHA and file mode. Private history, operational configuration, internal reports, credentials and unrelated projects are excluded. Import screening is a targeted automated check, not a comprehensive secret audit.
 
-Current workspace is a deliberately reduced test workspace; it does not establish full LLMD readiness. No distribution license has been selected.
+GitHub Actions tests the Rust workspace and Python simulator/broker, builds a release client and saves checksums and diagnostics. A separate workflow boots an isolated Ubuntu guest using a verified cached base image. Passing these checks does not establish deployment readiness or real terminal acceptance.
+
+No production or personal machine access is configured. No distribution license has been selected. See ci/README.md.

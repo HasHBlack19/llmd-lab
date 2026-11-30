@@ -1,0 +1,7 @@
+[Unit]
+Description=Exclusive LLMD synthetic fixture slice
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+MemorySwapMax=0

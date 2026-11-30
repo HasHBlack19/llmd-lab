@@ -1,4 +1,4 @@
-name: LLMD public contract tests
+name: LLMD public client tests and release
 on:
   push:
     branches: [main]
@@ -59,6 +59,21 @@ jobs:
           path: ${{ runner.temp }}/llmd-release/
           if-no-files-found: error
           retention-days: 7
+      - name: Broker and simulator tests
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/llmd-test-evidence"
+          (
+            cd llmd/crates/llmd-process/personal
+            gcc -std=gnu17 -Wall -Wextra -Werror -fsyntax-only gate.c
+            python3 -m unittest discover -v -p 'test_*.py'
+          ) 2>&1 | tee "$RUNNER_TEMP/llmd-test-evidence/broker.log"
+          (
+            cd llmd/simulator
+            python3 -m unittest discover -v -p 'test_*.py'
+          ) 2>&1 | tee "$RUNNER_TEMP/llmd-test-evidence/simulator.log"
       - name: Preserve test logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

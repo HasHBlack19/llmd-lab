@@ -1,5 +1,17 @@
 [workspace]
-members = ["crates/llmd-protocol", "crates/llmd-security"]
+members = [
+    "crates/llmd-protocol",
+    "crates/llmd-security",
+    "crates/llmd-agent",
+    "crates/llmd-transport",
+    "crates/llmd-store",
+    "crates/llmd-terminal",
+    "crates/llmd-files",
+    "crates/llmd-process",
+    "crates/llmd-browser",
+    "crates/llmd-cli",
+    "tests/parallel",
+]
 resolver = "2"
 
 [workspace.package]

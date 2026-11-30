@@ -1,0 +1,16 @@
+[Unit]
+Description=Independent LLMD ordinary session watchdog
+Requires=llmdsession.slice
+After=llmdsession.slice
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+RuntimeDirectory=llmd-session
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=llmd-session
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/llmd-personal/session_broker.py guard
+Restart=no
