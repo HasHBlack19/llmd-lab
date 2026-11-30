@@ -1,0 +1,147 @@
+name: S13 combined offline candidate acceptance
+on:
+  push:
+    branches: [ci/s13-combined]
+    paths: ['llmd/**', 'ci/s13/**', 'ci/s13-site/**', 'ci/s10d/**', '.github/workflows/s13-combined.yml']
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        working-directory: llmd
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-noble-x64-rust1931-v1-${{ hashFiles('llmd/Cargo.lock') }}
+      - name: Pinned toolchain and deterministic candidate formatting
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.93.1 --profile minimal --component rustfmt --component clippy
+          cargo +1.93.1 fmt --all
+          cargo +1.93.1 fmt --all -- --check
+          python3 - <<'PY'
+          import subprocess, base64, pathlib
+          allowed = {'llmd/crates/llmd-cli/src/'+p for p in ('local.rs','main.rs','personal_runtime.rs','session_runtime/system.rs')}
+          files = subprocess.check_output(['git','diff','--name-only'], text=True).splitlines()
+          assert set(files) <= allowed, files
+          for name in sorted(allowed):
+              p = pathlib.Path('..') / name
+              blob = subprocess.check_output(['git','hash-object',str(p)], text=True).strip()
+              print('S13_FORMATTED_BLOB', name, blob)
+          patch = subprocess.check_output(['git','diff','--binary'])
+          for i in range(0,len(patch),3000):
+              print('S13_FORMAT_PATCH', i//3000, base64.b64encode(patch[i:i+3000]).decode())
+          print('S13_FORMAT_PATCH_END', len(patch))
+          PY
+      - name: Locked dependencies
+        run: cargo +1.93.1 fetch --locked
+      - name: Format and Clippy
+        run: |
+          cargo +1.93.1 fmt --all -- --check
+          cargo +1.93.1 clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+      - name: All-feature build and tests
+        run: |
+          cargo +1.93.1 build --workspace --all-features --locked --offline
+          cargo +1.93.1 test --workspace --all-features --locked --offline
+      - name: Default-feature tests
+        run: cargo +1.93.1 test --workspace --locked --offline
+      - name: Verification limits
+        if: always()
+        run: echo 'Synthetic-only; reserved .invalid hostname, no live Site or VM; no release artifact.' >> "$GITHUB_STEP_SUMMARY"
+  cloud:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.18.0'
+      - name: Cloud typecheck and tests
+        working-directory: llmd/cloud
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - name: Browser worker mock tests
+        working-directory: llmd/crates/llmd-browser/worker
+        run: |
+          if [[ -f package-lock.json ]]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            npm install --ignore-scripts --no-audit --no-fund
+          fi
+          npm test
+      - name: Dashboard tests
+        working-directory: llmd/dashboard
+        run: |
+          node --check app.mjs
+          node --check model.mjs
+          node --test model.test.mjs
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Broker and gate
+        working-directory: llmd/crates/llmd-process/personal
+        run: |
+          gcc -std=gnu17 -Wall -Wextra -Werror -fsyntax-only gate.c
+          python3 -m unittest discover -v -p 'test_*.py'
+      - name: Simulator
+        working-directory: llmd/simulator
+        run: python3 -m unittest discover -v -p 'test_*.py'
+      - name: Acceptance validator
+        working-directory: llmd/benchmarks/acceptance
+        run: python3 -m unittest discover -v -p 'test_*.py'
+      - name: S13 independent harness unit tests
+        working-directory: ci/s13
+        run: |
+          python3 -m py_compile hosted.py verify.py
+          python3 -m unittest -v test_hosted.py
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.1'
+      - name: S13 deterministic bundles and hosted authority regressions
+        working-directory: ci/s13-site
+        run: |
+          set -euo pipefail
+          node build.mjs --full
+          node --check bundle.mjs
+          node --experimental-transform-types --test test/real-site.test.mjs
+          node --test test/build-real.test.mjs
+          cat bundle.mjs.manifest.json compat-bundle.mjs.manifest.json
+      - name: Independent S10D legacy regression
+        working-directory: ci/s10d
+        run: |
+          set -euo pipefail
+          node build.mjs --compat
+          node --check compat-bundle.mjs
+          node --test test-native.mjs
+          node build.mjs --full
+          node --check bundle.mjs
+          node --experimental-transform-types --test test-native-full.mjs test/authority.test.mjs test/authority-native.test.mjs test/bundle-integration.test.ts test-initializer.mjs test-init-races.mjs test-init-native.mjs test-migrations.mjs
