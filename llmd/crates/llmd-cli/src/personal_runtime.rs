@@ -366,7 +366,9 @@ fn absent(path: &str) -> Result<()> {
     }
 }
 
-fn stamp(m: &Metadata) -> (u64, u64, i64, i64) {
+type FileStamp = (u64, u64, i64, i64);
+
+fn stamp(m: &Metadata) -> FileStamp {
     (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
 }
 
@@ -448,7 +450,7 @@ impl SiteMarker {
         serde_json::from_value(value).map_err(|_| E::Forbidden.into())
     }
 
-    fn read() -> Result<(Self, (u64, u64, i64, i64))> {
+    fn read() -> Result<(Self, FileStamp)> {
         for path in ["/run", SESSION_ROOT] {
             let m = fs::symlink_metadata(path).map_err(|_| E::Unavailable)?;
             if !m.is_dir() || !protected(&m) {
@@ -485,7 +487,7 @@ fn checked_credentials(bytes: &[u8], marker: &SiteMarker) -> Result<llmd_transpo
     llmd_transport::Credentials::new(Some(&format!("Bearer {}", c.platform_token)), &c.device_token)
 }
 
-fn private_credentials(path: &std::path::Path) -> Result<(Vec<u8>, (u64, u64, i64, i64))> {
+fn private_credentials(path: &std::path::Path) -> Result<(Vec<u8>, FileStamp)> {
     let uid = rustix::process::geteuid().as_raw();
     let parent = path.parent().ok_or(E::Forbidden)?;
     if uid == 0 || !path.is_absolute() || parent.canonicalize().ok().as_deref() != Some(parent) {
@@ -512,10 +514,10 @@ fn private_credentials(path: &std::path::Path) -> Result<(Vec<u8>, (u64, u64, i6
 
 pub(crate) struct SiteAcceptance {
     pub marker: SiteMarker,
-    marker_stamp: (u64, u64, i64, i64),
+    marker_stamp: FileStamp,
     config_path: std::path::PathBuf,
     config_sha: String,
-    config_stamp: (u64, u64, i64, i64),
+    config_stamp: FileStamp,
 }
 
 impl SiteAcceptance {

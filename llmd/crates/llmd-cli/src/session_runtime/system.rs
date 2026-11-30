@@ -427,8 +427,8 @@ fn fixed_open() -> Result<w::Operation> {
 }
 
 enum ActiveAcceptance {
-    Loopback(SessionAcceptance),
-    Site(SiteAcceptance),
+    Loopback(Box<SessionAcceptance>),
+    Site(Box<SiteAcceptance>),
 }
 macro_rules! common_field {
     ($name:ident, $ty:ty) => {
@@ -466,12 +466,12 @@ impl ActiveAcceptance {
 
 pub fn run_site_acceptance(root: &Path, reviewed_sha: &str, config: &Path) -> Result<u16> {
     let (acceptance, credentials) = SiteAcceptance::load(reviewed_sha, config)?;
-    run_active(root, ActiveAcceptance::Site(acceptance), AcceptanceMode::Site, Some(credentials))
+    run_active(root, ActiveAcceptance::Site(Box::new(acceptance)), AcceptanceMode::Site, Some(credentials))
 }
 
 fn run_bounded(root: &Path, reviewed_sha: &str, mode: AcceptanceMode) -> Result<u16> {
     if mode == AcceptanceMode::Site { return Err(E::Forbidden.into()); }
-    run_active(root, ActiveAcceptance::Loopback(SessionAcceptance::load(reviewed_sha)?), mode, None)
+    run_active(root, ActiveAcceptance::Loopback(Box::new(SessionAcceptance::load(reviewed_sha)?)), mode, None)
 }
 
 fn run_active(root: &Path, acceptance: ActiveAcceptance, mode: AcceptanceMode,
