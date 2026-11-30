@@ -376,6 +376,13 @@ def open_production(path, initialize=False):
     db = journal.open_db(path, initialize)
     db.row_factory = sqlite3.Row
     if initialize:
+        # Fresh, local, root-owned production journal. Readers (notably the
+        # independent guardian with timeout=0) must see committed state while
+        # the broker writes, rather than treating a normal rollback-journal
+        # exclusive commit lock as unavailable authority. FULL durability
+        # remains in force; existing journals are not migrated online.
+        require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal")
+        require(db.execute("PRAGMA synchronous").fetchone()[0] == 2)
         db.execute("""CREATE TABLE scope_meta (
             session TEXT PRIMARY KEY, inode INTEGER NOT NULL,
             guardian TEXT NOT NULL DEFAULT '',
@@ -788,8 +795,11 @@ def guardian_step(db, previous, now, tick, identity, kill, clock=None):
                             failure_diagnostic("guardian_stop", detail="reason=" + reason)
                 break
         return current
-    except sqlite3.Error:
-        emergency_fallback(db, kill)
+    except sqlite3.Error as error:
+        try:
+            emergency_fallback(db, kill)
+        finally:
+            failure_diagnostic("guardian_fallback_sqlite", error)
         return sample()
 
 class Backend:
@@ -905,7 +915,10 @@ class Backend:
 
     def active(self, b, expected):
         r, m = lookup(self.db, b)
-        require(not stopped_intent(b) and r["state"] == expected and scope_ok(b, m) and b["broker"] == generation())
+        require(not stopped_intent(b))
+        require(r["state"] == expected)
+        require(scope_ok(b, m))
+        require(b["broker"] == generation())
         require(guard_matches(m))
         now, tick = self.clock()
         require(not stopped_intent(b) and fresh(b, m, now, tick))
@@ -1607,8 +1620,11 @@ def main():
                                              and m["guardian"] == os.environ.get("INVOCATION_ID")
                                              and acceptance_guard(b), kill_exact,
                                              clock=lambda: (wall(), mono()))
-                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
-                    emergency_fallback(db, kill_exact)
+                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    try:
+                        emergency_fallback(db, kill_exact)
+                    finally:
+                        failure_diagnostic("guardian_fallback_outer", error)
                 time.sleep(.05)
 
 

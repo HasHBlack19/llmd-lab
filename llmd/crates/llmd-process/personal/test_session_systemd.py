@@ -595,7 +595,37 @@ class SystemdSessionTest(unittest.TestCase):
         self.assertTrue(self.db.execute("SELECT 1 FROM quarantined").fetchone())
         self.assertEqual(self.db.execute("SELECT state FROM records").fetchone()[0], "ALLOCATED")
 
+    def test_fresh_wal_guard_reads_committed_authority_during_exclusive_writer(self):
+        self.assertEqual(self.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(self.db.execute("PRAGMA synchronous").fetchone()[0], 2)
+        path = self.db.execute("PRAGMA database_list").fetchone()[2]
+        other = s.sqlite3.connect(path, timeout=0, isolation_level=None)
+        other.row_factory = s.sqlite3.Row
+        self.addCleanup(other.close)
+        self.db.execute("BEGIN EXCLUSIVE")
+        killed = []
+        try:
+            self.db.execute("UPDATE scope_meta SET seq=seq+1 WHERE session=?",
+                            (self.b["session"],))
+            self.assertEqual(s.lookup(other, self.b)[1]["seq"], 1)
+            with patch.object(s, "emergency_fallback") as fallback:
+                s.guardian_step(other, (self.now, self.tick), self.now, self.tick,
+                                lambda *_: True, lambda b, m: killed.append(b["scope"]))
+                fallback.assert_not_called()
+            self.assertEqual(killed, [])
+            self.assertFalse(s.stopped_intent(self.b))
+            # A stalled WAL writer cannot delay an independent expiry signal.
+            s.guardian_step(other, (self.now, self.tick), self.now+4000, self.tick+4000,
+                            lambda *_: True, lambda b, m: killed.append(b["scope"]))
+            self.assertEqual(killed, [self.b["scope"]])
+            self.assertTrue(s.stopped_intent(self.b))
+        finally:
+            self.db.execute("ROLLBACK")
+
     def test_exclusive_writer_fallback_uses_registered_scope(self):
+        # Exercise genuine read failure in legacy rollback-journal mode.
+        # Production provisioning uses WAL; fallback itself must still fail closed.
+        self.assertEqual(self.db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
         root = s.STATE / "cg"
         root.mkdir()
         path = self.db.execute("PRAGMA database_list").fetchone()[2]
@@ -950,6 +980,9 @@ class SystemdSessionTest(unittest.TestCase):
         self.assertEqual(killed, [b["scope"]])
 
     def test_direct_stop_unreadable_journal_signals_registry(self):
+        # Exercise genuine read failure in legacy rollback-journal mode.
+        # Production provisioning uses WAL; fallback itself must still fail closed.
+        self.assertEqual(self.db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
         path = self.db.execute("PRAGMA database_list").fetchone()[2]
         other = s.sqlite3.connect(path, timeout=0, isolation_level=None)
         other.row_factory = s.sqlite3.Row
