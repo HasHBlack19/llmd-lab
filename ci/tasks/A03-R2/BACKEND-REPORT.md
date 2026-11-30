@@ -30,3 +30,7 @@ No evidence-backed functional change is justified. Do not relax freshness, clock
 ## Remaining blocker and handoff
 
 The exact failure condition remains unknown. The next separately authorized trial must preserve the new bounded diagnostic journal records for broker/guardian (including first start and cleanup errors), the durable scope-meta/state evidence and transient unit observations before cleanup; never collect raw PTY output or credentials. A failed launch remains UnknownOutcome and must not be retried. Coordinator owns integration/source pin and any future real test approval. No claim of functional fix or real acceptance is made.
+
+## Verified hosted CI result
+
+PASS: [run 46379786969](https://github.com/HasHBlack19/llmd-lab/actions/runs/46379786969), job 141715863223, exact tested commit `1d46db48e4922b85a65cbf6c588cc94e7c71e582`. Hosted job log confirms both new regressions passed and `Ran 87 tests in 13.380s` / `OK`. This report-only follow-up does not trigger the branch workflow; no implementation changes since the tested commit. The test result is mock/unit evidence only, not proof of a functional real-system fix or physical acceptance.
