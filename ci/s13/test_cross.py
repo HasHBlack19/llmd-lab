@@ -44,7 +44,7 @@ class Cross(unittest.TestCase):
         self.assertTrue(fixture,"actual S14/01 Scheduler JSONL mandatory")
         p=out/"broker-read.json"
         dump(p,read_from_broker_helper())
-        proc=subprocess.Popen(["node",str(ROOT/"ci/s13-site/test/s14-cross-worker.mjs"),
+        proc=subprocess.Popen(["node","--experimental-transform-types",str(ROOT/"ci/s13-site/test/s14-cross-worker.mjs"),
                                str(Path(fixture).resolve()),str(p),str(out),mode],
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
         transcript,failures,driver=[],[],[]
