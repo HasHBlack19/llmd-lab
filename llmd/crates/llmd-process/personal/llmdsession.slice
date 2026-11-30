@@ -2,6 +2,7 @@
 Description=Exclusive LLMD ordinary session slice
 [Slice]
 CPUAccounting=yes
+CPUWeight=100
 MemoryAccounting=yes
 TasksAccounting=yes
 MemorySwapMax=0
