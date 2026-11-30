@@ -5,18 +5,65 @@ on:
     paths: ['llmd/**', '.github/workflows/ci.yml']
   pull_request:
     paths: ['llmd/**', '.github/workflows/ci.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Test protocol and security crates
+      - name: Restore public Cargo registry cache
+        id: cargo-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-noble-x64-rust1931-v1-${{ hashFiles('llmd/Cargo.lock') }}
+      - name: Prepare locked toolchain and dependencies
         working-directory: llmd
         run: |
           rustup toolchain install 1.93.1 --profile minimal
-          cargo +1.93.1 test --workspace
+          cargo +1.93.1 fetch --locked
+          echo "CARGO_CACHE_HIT=${{ steps.cargo-cache.outputs.cache-hit }}"
+      - name: Test workspace
+        working-directory: llmd
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/llmd-test-evidence"
+          cargo +1.93.1 test --workspace --locked --offline 2>&1 | tee "$RUNNER_TEMP/llmd-test-evidence/tests.log"
+          git rev-parse HEAD > "$RUNNER_TEMP/llmd-test-evidence/source-commit.txt"
+      - name: Build release client when imported
+        if: github.event_name != 'pull_request' && hashFiles('llmd/crates/llmd-cli/src/bin/llmd-client.rs') != ''
+        working-directory: llmd
+        run: |
+          set -euo pipefail
+          cargo +1.93.1 build --release --locked --offline --bin llmd-client
+          out="$RUNNER_TEMP/llmd-release"
+          mkdir -p "$out"
+          install -m0755 target/release/llmd-client "$out/llmd-client"
+          git rev-parse HEAD > "$out/source-commit.txt"
+          rustc +1.93.1 --version > "$out/toolchain.txt"
+          cd "$out"
+          sha256sum llmd-client > SHA256SUMS
+      - name: Upload release client and checksum
+        if: github.event_name != 'pull_request' && hashFiles('llmd/crates/llmd-cli/src/bin/llmd-client.rs') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: llmd-client-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/llmd-release/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: llmd-test-evidence
+          path: ${{ runner.temp }}/llmd-test-evidence/
+          if-no-files-found: warn
+          retention-days: 7

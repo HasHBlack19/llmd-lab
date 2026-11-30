@@ -1,0 +1,87 @@
+name: LLMD verified VM base cache and KVM smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vm-cache.yml', 'ci/kvm-boot.S']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: llmd-public-vm-cache
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASE_SHA: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install QEMU and verify KVM access
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          lscpu
+          free -m
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ubuntu-keyring
+          test -c /dev/kvm
+          sudo -n python3 -c 'import os,fcntl; f=os.open("/dev/kvm",os.O_RDWR); assert fcntl.ioctl(f,0xae00,0)==12; os.close(fcntl.ioctl(f,0xae01,0)); os.close(f); print("KVM_CREATE_VM_PASS")'
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --groups kvm llmd-vmhost
+      - name: Execute a minimal guest instruction stream
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/llmd-vm-evidence"
+          mkdir -p "$out"
+          work=$(mktemp -d)
+          as --32 ci/kvm-boot.S -o "$work/boot.o"
+          ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$work/boot.o" -o "$work/boot.img"
+          test "$(stat -c %s "$work/boot.img")" = 512
+          sudo install -d -o llmd-vmhost -g llmd-vmhost -m 0700 /var/tmp/llmd-smoke
+          sudo install -o root -g llmd-vmhost -m 0440 "$work/boot.img" /var/tmp/llmd-smoke/boot.img
+          set +e
+          sudo -u llmd-vmhost timeout --kill-after=5s 45s qemu-system-x86_64 -no-user-config -nodefaults -machine pc,accel=kvm -cpu host -smp 1 -m 128 -display none -monitor none -nic none -no-reboot -serial stdio -drive file=/var/tmp/llmd-smoke/boot.img,format=raw,if=ide,readonly=on -device isa-debug-exit,iobase=0xf4,iosize=0x04 -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny >"$out/kvm.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/kvm.log"
+          echo "QEMU_EXIT=$rc"
+          test "$rc" -eq 33
+          grep -q LLMD_KVM_GUEST_EXEC_PASS "$out/kvm.log"
+      - name: Restore immutable Ubuntu base cache
+        id: image-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: .vm-base-cache/
+          key: ubuntu-noble-amd64-base-v1-${{ env.BASE_SHA }}
+      - name: Download and verify signed Ubuntu base
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .vm-base-cache
+          cd .vm-base-cache
+          img=ubuntu-24.04-server-cloudimg-amd64.img
+          url=https://cloud-images.ubuntu.com/releases/noble/release/
+          if [ "${{ steps.image-cache.outputs.cache-hit }}" != true ]; then
+            for f in SHA256SUMS SHA256SUMS.gpg "$img"; do
+              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 1 --output "$f" "$url$f"
+            done
+          fi
+          gpgv --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg SHA256SUMS.gpg SHA256SUMS
+          printf '%s  %s\n' "$BASE_SHA" "$img" | sha256sum -c -
+          awk -v name="$img" '$2==name || $2=="*"name {print}' SHA256SUMS > one.sum
+          test "$(wc -l < one.sum)" = 1
+          sha256sum -c one.sum
+          qemu-img info "$img"
+          echo "UBUNTU_BASE_CACHE_HIT=${{ steps.image-cache.outputs.cache-hit }}"
+          echo "$BASE_SHA" > "$RUNNER_TEMP/llmd-vm-evidence/base-sha256.txt"
+      - name: Preserve smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: llmd-vm-smoke-evidence
+          path: ${{ runner.temp }}/llmd-vm-evidence/
+          if-no-files-found: warn
+          retention-days: 7
