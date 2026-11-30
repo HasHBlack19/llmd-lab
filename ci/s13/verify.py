@@ -24,6 +24,7 @@ BROKER_COLUMNS = {
     "stop_progress": "session,binding,inode,invocation,attempted,cleanup",
     "verified_stops": "session,binding,inode,invocation,attempted",
     "effect_attempts": "session,request_id,job_id,lease_id,fence,write_id,wire,outcome",
+    "site_acceptance_pins": "session,namespace,marker,peer_pid,peer_identity",
     "quarantined": "session",
     "cancelled_allocations": "session,scope,actor,wire",
 }
@@ -206,6 +207,7 @@ def get_unit(sample, name):
 # S13: hosted evidence is obtained independently of the caller and checked
 # against actual local SQLite receipts. No cross-host monotonic comparison.
 from hosted import verify_hosted, bounded_json
+from evidence import verify_pin, verify_effective_unit, verify_native, verify_guest_timing
 
 
 def verify(out, client_db, summary, data, timeline):
@@ -228,6 +230,9 @@ def verify(out, client_db, summary, data, timeline):
                                     and p["time_ns"] == f"time:[{config['time_namespace']}]"
                                     for p in seen_client), "client process identity or observation")
     records = verify_hosted(out, client_db, config)
+    verify_native(out, config)
+    verify_pin(out, config, data, observations)
+    verify_guest_timing(records, observations)
     expected = ["open", "write", "read", "resize", "close"]
     check([r["request"]["payload"]["job_id"] for r in records] == expected, "fixture completion sequence")
     completions = {r["request"]["payload"]["job_id"]: r for r in records}
@@ -263,6 +268,9 @@ def verify(out, client_db, summary, data, timeline):
     check(all(len(data[k]) == 1 for k in ("records", "scope_meta", "stop_progress", "verified_stops"))
           and len(data["effect_attempts"]) == 3, "broker journal row counts")
     openings = {wire(r["wire"])["request"]["job_id"]: r for r in data["records"]}
+    from hosted import snapshot
+    jobs = snapshot(bounded_json(out / "cloud-final.json"), config)["jobs"]
+    exact = {j["request"]["job_id"]: j["request"] for j in jobs}
     checked_scopes = []
     previous_clear = 0
     previous_close = 0
@@ -284,7 +292,8 @@ def verify(out, client_db, summary, data, timeline):
                       (row["binding"], meta["inode"], inv, 1) for p in (proof, progress)), f"{scope}: durable stop proof")
         opening = completions["open" + suffix]["request"]["payload"]
         closing_job = completions["close" + suffix]["request"]["payload"]
-        check(opening["lease"] == wire(row["wire"])["lease"] and
+        check(wire(row["wire"])["request"] == exact["open"] and
+              opening["lease"] == wire(row["wire"])["lease"] and
               opening["body"]["value"]["payload"]["session_id"] == sid and
               closing_job["body"]["value"] == {"kind": "terminal_closed",
                   "payload": {"session_id": sid, "state": "stopped_verified"}}, f"{scope}: open/close correlation")
@@ -294,7 +303,10 @@ def verify(out, client_db, summary, data, timeline):
             j = wire(attempt["wire"])
             completed = completions[job]["request"]["payload"]
             result = load_json(attempt["outcome"])
-            check(attempt["session"] == sid and j["request"]["job_id"] == job and
+            check(attempt["session"] == sid and j["request"] == exact[job] and
+                  j["request"]["operation"]["payload"]["session_id"] == sid and
+                  attempt["write_id"] == ("write-fixed" if verb == "write" else None) and
+                  j["request"]["job_id"] == job and
                   j["request"]["request_id"] == attempt["request_id"] and
                   j["lease"] == completed["lease"] and
                   (attempt["lease_id"], attempt["fence"]) == (j["lease"]["lease_id"], j["lease"]["fencing_token"])
@@ -320,6 +332,8 @@ def verify(out, client_db, summary, data, timeline):
         first = started[0]
         pid = int(get_unit(first, name)["MainPID"])
         props = get_unit(first, name)
+        for sample in started:
+            verify_effective_unit(get_unit(sample, name))
         check(all(int(get_unit(s, name)["MainPID"]) == pid for s in started)
               and props["ControlGroup"] == cgpath and props["User"] == props["Group"] == "llmd-session"
               and props["NoNewPrivileges"] == props["ProtectControlGroups"] == props["Transient"] == "yes"
@@ -377,6 +391,8 @@ def verify(out, client_db, summary, data, timeline):
                              retired_observed_ns=retired["mono_ns"] if retired else None,
                              local_receipt_observed_ns={job + suffix: completions[job + suffix]["mono_ns"]
                                                      for job in ("open", "write", "read", "resize", "close")}))
+        check(reaped and 0 < reaped[0]["mono_ns"] - first["mono_ns"] <= 30_000_000_000,
+              f"{scope}: guest observed lifetime exceeds bound")
         check(previous_clear and previous_clear < previous_close, f"{scope}: missing stop observation before local close receipt observation")
         if retired is not None:
             previous_clear = max(previous_clear, retired["mono_ns"])
@@ -420,7 +436,7 @@ def main(out, broker_db, client_db):
         # Exception strings may include arbitrary evidence or secrets.
         check(False, f"evidence unavailable or malformed ({type(exc).__name__})")
     diagnostic(out / "timeline.json", timeline)
-    report = (["NO-GO"] + errors) if errors else ["PASS: fixed physical evidence and hosted correlation (positive case only)"]
+    report = (["NO-GO"] + errors) if errors else ["LOCAL-PASS: structural positive evidence only; external gate required"]
     try:
         write_atomic(out / "scope-verdict.txt", "\n".join(report) + "\n")
     except EVIDENCE_ERRORS as exc:
