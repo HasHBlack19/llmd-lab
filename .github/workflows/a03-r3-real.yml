@@ -1,0 +1,322 @@
+name: LLMD A03-R3 bounded diagnostic acceptance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/a03-r3-real.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: llmd-first-real
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BASE_SHA: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      RELEASE_COMMIT: 6811866cbd74f56bffadebb61c0c42f38351335c
+      INSTALL_COMMIT: 04a86faae851eb261281b6cf2ead1bb94b2ac7dd
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify authorized retry prerequisites
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api repos/HasHBlack19/llmd-lab/actions/runs/46375876606 --jq '.status + ":" + .conclusion')" = completed:failure
+          test "$(gh api repos/HasHBlack19/llmd-lab/actions/runs/46376821652 --jq '.status + ":" + .conclusion')" = completed:success
+          test "$(gh api repos/HasHBlack19/llmd-lab/actions/runs/46373855080 --jq '.status + ":" + .conclusion')" = completed:success
+          git diff --exit-code "$INSTALL_COMMIT" HEAD -- llmd
+          git diff --exit-code "$RELEASE_COMMIT" "$INSTALL_COMMIT" -- llmd/Cargo.toml llmd/Cargo.lock 'llmd/crates/**/*.rs' 'llmd/crates/**/Cargo.toml' llmd/benchmarks llmd/tests
+          test "$(gh api repos/HasHBlack19/llmd-lab/actions/runs/46377862645 --jq '.status + ":" + .conclusion')" = completed:failure
+          for run in 46379786969 46379555324; do
+            test "$(gh api "repos/HasHBlack19/llmd-lab/actions/runs/$run" --jq '.status + ":" + .conclusion')" = completed:success
+          done
+          diff -u <(printf '%s\n' llmd/audits/ASTRA-03/test_verify_r2.py llmd/audits/ASTRA-03/verify.py llmd/crates/llmd-process/personal/session_systemd.py llmd/crates/llmd-process/personal/test_session_systemd.py) <(git diff --name-only c077ec6b459694ba7553d52d987543a6445b6ab4 "$INSTALL_COMMIT" -- llmd | sort)
+          git show 4c1850afe327dd96b77f9a2ea31cc29350709203:llmd/crates/llmd-process/personal/llmdsession.slice | sed '/^CPUAccounting=yes$/a CPUWeight=100' | cmp - llmd/crates/llmd-process/personal/llmdsession.slice
+      - name: Restore verified Ubuntu image
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: .vm-base-cache/
+          key: ubuntu-noble-amd64-base-v1-${{ env.BASE_SHA }}
+          fail-on-cache-miss: true
+      - name: Prepare host tools
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage ubuntu-keyring dpkg-dev
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --groups kvm llmd-vmhost
+          free -m
+          df -h /var/tmp
+          mkdir -p "$RUNNER_TEMP/stage-a-evidence" "$RUNNER_TEMP/stage-a-input"
+      - name: Retrieve exact tested release and verify archive
+        env:
+          DOWNLOAD_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/stage-a-input"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 120 --header "Authorization: Bearer $DOWNLOAD_TOKEN" --output release.zip https://api.github.com/repos/HasHBlack19/llmd-lab/actions/artifacts/15355488242/zip
+          unset DOWNLOAD_TOKEN
+          printf '%s  release.zip\n' 15f4c25e95dc7adaf6dd5b60ca3234da76d12659a2b3139d5f0c8b00c96a07fc | sha256sum -c -
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("release.zip") as z:
+              assert sorted(z.namelist()) == ["SHA256SUMS", "llmd-client", "source-commit.txt", "toolchain.txt"]
+              z.extractall("release")
+          PY
+          cd release
+          test "$(cat source-commit.txt)" = "$RELEASE_COMMIT"
+          grep -Eq '^[a-f0-9]{64}  llmd-client$' SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          sha256sum --strict -c SHA256SUMS
+          test "$(cut -d' ' -f1 SHA256SUMS)" = 2347452b21eb3d45c1b8e27b897d7cc1f44b488dfb9cfec3143833b3b1b41d34
+          cat SHA256SUMS toolchain.txt source-commit.txt
+          cp SHA256SUMS "$RUNNER_TEMP/stage-a-evidence/release-sha256.txt"
+      - name: Assemble exact source archive and offline packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/stage-a-input"
+          audit=llmd/audits/ASTRA-03
+          changed='llmd/crates/llmd-process/personal/(llmdsession\.slice|session_systemd\.py|test_session_systemd\.py)'
+          grep -Ev "  $changed$" "$audit/source.sha256" | sha256sum --strict -c -
+          {
+            grep -Ev "  $changed$" "$audit/source.sha256"
+            sha256sum llmd/crates/llmd-process/personal/{llmdsession.slice,session_systemd.py,test_session_systemd.py}
+          } | sort -k2 > "$input/source.sha256"
+          sha256sum --strict -c "$input/source.sha256"
+          diff -u <(awk '{print $2}' "$input/source.sha256" | sort) <(git ls-files llmd/simulator llmd/crates/llmd-process/personal | sort)
+          git archive --format=tar "$INSTALL_COMMIT" llmd/simulator llmd/crates/llmd-process/personal > "$input/astra03-source.tar"
+          test "$(git get-tar-commit-id < "$input/astra03-source.tar")" = "$INSTALL_COMMIT"
+          cp "$audit/"{guest.sh,observe.py,fixture-log.py,verify.py} "$input/"
+          sed -i "s/^sha=0a6a8cd460b63f17e2da56785323e8fafbe78841$/sha=$INSTALL_COMMIT/" "$input/guest.sh"
+          grep -Fxq "sha=$INSTALL_COMMIT" "$input/guest.sh"
+          cp "$input/release/"{llmd-client,SHA256SUMS,source-commit.txt,toolchain.txt} "$input/"
+          rm -rf "$input/release" "$input/release.zip"
+          bash -n "$input/guest.sh"
+          (cd llmd/audits/ASTRA-03 && python3 -B -m unittest -v test_verify_r2)
+          (cd llmd/crates/llmd-process/personal && python3 -B -m unittest -v test_session_systemd)
+          {
+            echo "Operator: repository owner authorized one fixed two-session normal trial in disposable hosted KVM"
+            echo "Stage A 46374784251 PASS; original release 46373855080 PASS; prior trial 46377862645 NO-GO UnknownOutcome; backend diagnostics 46379786969 PASS; verifier 46379555324 PASS"
+            echo "This run: $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT; workflow commit $GITHUB_SHA"
+            date -u -Is
+            echo "Binary build commit: $RELEASE_COMMIT; installation and marker source: $INSTALL_COMMIT; Rust inputs unchanged; CPUWeight=100; tested backend diagnostics and verifier fixes; copied guest script changes only source pin"
+            cat "$input/SHA256SUMS" "$input/toolchain.txt"
+            echo "Host boundary: github-hosted runner; QEMU unprivileged dedicated UID; KVM; no NIC, host shares, device passthrough, or guest secrets; fresh qcow2 overlay; immutable signed Ubuntu base $BASE_SHA"
+            echo "Only fixed ASTRA-03 trial after same-boot install, exact source and hash verification, and inactive-unit checks; external timeout and poweroff"
+          } > "$input/operator.txt"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          mkdir -p "$input/debs/partial"
+          touch "$RUNNER_TEMP/stage-a-empty-status"
+          sudo apt-get -o Dir::State::status="$RUNNER_TEMP/stage-a-empty-status" -o Dir::Cache::archives="$input/debs" --download-only --no-install-recommends -y install gcc libc6-dev binutils make pkg-config
+          sudo chown -R "$(id -u):$(id -g)" "$input/debs"
+          rm -f "$input/debs/lock"
+          rmdir "$input/debs/partial"
+          (cd "$input/debs"; dpkg-scanpackages . /dev/null > Packages)
+          test -s "$input/debs/Packages"
+          cd "$input"
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/stage-a-manifest"
+          cp "$RUNNER_TEMP/stage-a-manifest" INPUT_SHA256SUMS
+          genisoimage -quiet -R -V ASTRAINPUT -o "$RUNNER_TEMP/stage-a.iso" .
+          sha256sum astra03-source.tar INPUT_SHA256SUMS
+      - name: Verify base and prepare disposable guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd .vm-base-cache
+          gpgv --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg SHA256SUMS.gpg SHA256SUMS
+          printf '%s  ubuntu-24.04-server-cloudimg-amd64.img\n' "$BASE_SHA" | sha256sum -c -
+          work=/var/tmp/llmd-stage-a
+          sudo install -d -o root -g llmd-vmhost -m0750 "$work"
+          sudo install -o root -g llmd-vmhost -m0440 ubuntu-24.04-server-cloudimg-amd64.img "$work/base.qcow2"
+          sudo qemu-img create -f qcow2 -F qcow2 -b "$work/base.qcow2" "$work/guest.qcow2" 16G
+          sudo chown llmd-vmhost:llmd-vmhost "$work/guest.qcow2"
+          sudo chmod 0600 "$work/guest.qcow2"
+          sudo install -o root -g llmd-vmhost -m0440 "$RUNNER_TEMP/stage-a.iso" "$work/inputs.iso"
+          input="$RUNNER_TEMP/stage-a-input"
+          archive_hash=$(sha256sum "$input/astra03-source.tar" | cut -d' ' -f1)
+          manifest_hash=$(sha256sum "$input/INPUT_SHA256SUMS" | cut -d' ' -f1)
+          digest=$(cut -d' ' -f1 "$input/SHA256SUMS")
+          cd "$(mktemp -d)"
+          cat > user-data <<'EOF'
+          #cloud-config
+          hostname: llmd-stage-a
+          disable_root: true
+          ssh_pwauth: false
+          users: []
+          package_update: false
+          package_upgrade: false
+          write_files:
+            - path: /usr/local/sbin/llmd-stage-a
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -euo pipefail
+                umask 077
+                exec >/dev/ttyS1 2>&1
+                finish() {
+                  rc=$?
+                  trap - EXIT
+                  set +e
+                  echo "ASTRA_RUN_EXIT=$rc"
+                  e=/var/lib/llmd-astra03/evidence
+                  if test -d "$e" && test -f /opt/llmd-astra03/verify.py && ! test -s "$e/sqlite-evidence.json"; then
+                    /usr/bin/python3 -IB - "$e" <<'PY'
+                import importlib.util, pathlib, sys
+                out = pathlib.Path(sys.argv[1])
+                spec = importlib.util.spec_from_file_location("verify_evidence", "/opt/llmd-astra03/verify.py")
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                summary, data = mod.collect_journals(pathlib.Path("/var/lib/llmd-astra03/client/session-real.sqlite"), pathlib.Path("/var/lib/llmd-session/journal.sqlite"))
+                mod.diagnostic(out / "fallback-sqlite-evidence.json", dict(summary, broker=data, incomplete=True))
+                PY
+                  fi
+                  if test -s "$e/journal.jsonl"; then
+                    /usr/bin/python3 -IB - "$e/journal.jsonl" <<'PY'
+                import json, sys
+                for line in open(sys.argv[1]):
+                    try:
+                        msg = json.loads(line).get("MESSAGE")
+                        if isinstance(msg, str) and msg.startswith("llmd-session diagnostic event="):
+                            print(msg[:1024])
+                    except (ValueError, TypeError):
+                        pass
+                PY
+                  fi
+                  for f in stage-a-listener.txt stage-a-fixture.log stage-a-client.log client-ldd.txt hashes.txt scope-verdict.txt verdict.txt client-exit client.log; do
+                    if test -f "$e/$f"; then echo "=== $f ==="; tail -100 "$e/$f"; fi
+                  done
+                  if test -d "$e"; then
+                    files=()
+                    for f in source-check.txt client-elf.txt client-ldd.txt stage-a-listener.txt stage-a-client.log stage-a-fixture.log hashes.txt hash-check.txt operator.txt preflight.txt real-listener.txt public-evidence.txt trial-started observer-ready observations.jsonl timeline.json fixture.log client.log client-exit client-finished marker.json final-unix.txt final-units.txt final-jobs.txt sqlite-evidence.json fallback-sqlite-evidence.json scope-verdict.txt verdict.txt after-stop-unix.txt journal.jsonl; do
+                      if test -f "$e/$f" && test ! -L "$e/$f"; then files+=("$f"); fi
+                    done
+                    if (( ${#files[@]} )); then
+                      tar -czf /root/astra03/evidence.tar.gz -C "$e" "${files[@]}"
+                      if test "$(stat -c %s /root/astra03/evidence.tar.gz)" -le 16777216; then
+                        base64 /root/astra03/evidence.tar.gz >/dev/ttyS2
+                        echo ASTRA_EVIDENCE_EXPORTED
+                      fi
+                    fi
+                  fi
+                  sync
+                  exit "$rc"
+                }
+                trap finish EXIT
+                echo ASTRA_INSTALL_BEGIN
+                test "$(ls /sys/class/net | xargs)" = lo
+                test -z "$(ip route show default)"
+                test ! -e /dev/kvm
+                test ! -e /run/docker.sock
+                if findmnt -rn -t 9p,virtiofs,vboxsf,cifs,nfs,nfs4 | grep -q .; then exit 1; fi
+                install -d -m0700 /root/astra03 /mnt/astra-input
+                mount -o ro,nodev,nosuid,noexec /dev/disk/by-label/ASTRAINPUT /mnt/astra-input
+                cd /mnt/astra-input
+                printf '%s  INPUT_SHA256SUMS\n' MANIFEST_HASH | sha256sum -c -
+                sha256sum --strict -c INPUT_SHA256SUMS
+                cp -- astra03-source.tar guest.sh observe.py fixture-log.py verify.py source.sha256 llmd-client SHA256SUMS operator.txt /root/astra03/
+                chmod -R go-rwx /root/astra03
+                printf '%s  /root/astra03/llmd-client\n' CLIENT_HASH | sha256sum -c -
+                test -r /mnt/astra-input/debs/Packages
+                printf 'deb [trusted=yes] file:/mnt/astra-input/debs ./\n' >/etc/apt/llmd-offline.list
+                aptopts=(-o Dir::Etc::sourcelist=/etc/apt/llmd-offline.list -o Dir::Etc::sourceparts=- -o Acquire::Languages=none -o Acquire::Retries=0)
+                apt-get "${aptopts[@]}" update
+                DEBIAN_FRONTEND=noninteractive apt-get "${aptopts[@]}" --no-install-recommends -y install gcc libc6-dev binutils make pkg-config
+                cd /
+                umount /mnt/astra-input
+                echo ASTRA_PACKAGES_PASS
+                env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -x /root/astra03/guest.sh install /root/astra03/astra03-source.tar ARCHIVE_HASH /root/astra03/llmd-client CLIENT_HASH --isolated-guest-approved
+                test -s /var/lib/llmd-session/generation
+                test -s /var/lib/llmd-session/journal.sqlite
+                test ! -e /run/llmd-session/acceptance-v1.json
+                for unit in llmd-session-broker.service llmd-session-guardian.service llmdsession.slice; do
+                  test "$(systemctl show -p ActiveState --value "$unit")" = inactive
+                  test "$(systemctl show -p FragmentPath --value "$unit")" = "/etc/systemd/system/$unit"
+                  test -z "$(systemctl show -p DropInPaths --value "$unit")"
+                done
+                echo ASTRA_INSTALL_STAGE_A_PASS
+                echo ASTRA_TRIAL_BEGIN
+                env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash /root/astra03/guest.sh trial /root/astra03/operator.txt --reviewed-preflight
+                grep -Fxq 'PASS: fixed two-session trial and service shutdown' /var/lib/llmd-astra03/evidence/verdict.txt
+                test ! -e /run/llmd-session/acceptance-v1.json
+                echo ASTRA_REAL_ACCEPTANCE_PASS
+          runcmd:
+            - [/usr/local/sbin/llmd-stage-a]
+          power_state:
+            mode: poweroff
+            delay: now
+            timeout: 120
+            condition: true
+          EOF
+          sed -i -e "s/MANIFEST_HASH/$manifest_hash/g" -e "s/ARCHIVE_HASH/$archive_hash/g" -e "s/CLIENT_HASH/$digest/g" user-data
+          printf 'instance-id: llmd-stage-a-%s\nlocal-hostname: llmd-stage-a\n' "$GITHUB_RUN_ID" > meta-data
+          printf 'version: 2\nethernets: {}\n' > network-config
+          cloud-localds --network-config=network-config seed.img user-data meta-data
+          sudo install -o root -g llmd-vmhost -m0440 seed.img "$work/seed.img"
+          for f in boot.log stage-a.log evidence.b64; do sudo install -o llmd-vmhost -g llmd-vmhost -m0600 /dev/null "$work/$f"; done
+      - name: Run offline installation and stream guest diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=/var/tmp/llmd-stage-a
+          out="$RUNNER_TEMP/stage-a-evidence"
+          sudo tail -n +1 -F "$work/stage-a.log" &
+          tailpid=$!
+          trap 'kill "$tailpid" 2>/dev/null || true' EXIT
+          set +e
+          sudo -n -u llmd-vmhost timeout --kill-after=5s 660s qemu-system-x86_64 \
+            -no-user-config -nodefaults -machine q35,accel=kvm -cpu host,svm=off,vmx=off -smp 2 -m 4096 \
+            -display none -monitor none -nic none -no-reboot -serial "file:$work/boot.log" -serial "file:$work/stage-a.log" -serial "file:$work/evidence.b64" \
+            -drive "file=$work/guest.qcow2,format=qcow2,if=virtio" \
+            -drive "file=$work/seed.img,format=raw,if=virtio,readonly=on" \
+            -drive "file=$work/inputs.iso,format=raw,if=virtio,readonly=on" \
+            -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny
+          rc=$?
+          set -e
+          for f in boot.log stage-a.log; do sudo install -o "$(id -u)" -g "$(id -g)" -m0600 "$work/$f" "$out/$f"; done
+          echo "QEMU_EXIT=$rc"
+          sudo install -o "$(id -u)" -g "$(id -g)" -m0600 "$work/evidence.b64" "$out/evidence.b64"
+          python3 - "$out" <<'PY'
+          import base64, pathlib, sys, tarfile
+          out = pathlib.Path(sys.argv[1])
+          src = out / "evidence.b64"
+          if src.stat().st_size:
+              assert src.stat().st_size <= 24 * 1024 * 1024
+              data = base64.b64decode(b"".join(src.read_bytes().split()), validate=True)
+              p = out / "guest-evidence.tar.gz"
+              p.write_bytes(data)
+              with tarfile.open(p, "r:gz") as tf:
+                  items = tf.getmembers()
+                  assert len(items) <= 40
+                  assert all(x.isfile() and "/" not in x.name and x.name not in (".", "..") for x in items)
+                  assert sum(x.size for x in items) <= 128 * 1024 * 1024
+                  for x in items:
+                      print("Evidence:", x.name, x.size)
+              src.unlink()
+          PY
+          tail -100 "$out/stage-a.log"
+          sudo qemu-img check "$work/guest.qcow2"
+          test "$(sudo sha256sum "$work/base.qcow2" | cut -d' ' -f1)" = "$BASE_SHA"
+          test "$rc" -eq 0
+          grep -q '^ASTRA_INSTALL_STAGE_A_PASS' "$out/stage-a.log"
+          grep -q '^ASTRA_REAL_ACCEPTANCE_PASS' "$out/stage-a.log"
+          grep -q '^ASTRA_RUN_EXIT=0' "$out/stage-a.log"
+          grep -q '^ASTRA_EVIDENCE_EXPORTED' "$out/stage-a.log"
+          test -s "$out/guest-evidence.tar.gz"
+      - name: Preserve installation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: a03-r3-evidence
+          path: ${{ runner.temp }}/stage-a-evidence/
+          if-no-files-found: warn
+          retention-days: 7
