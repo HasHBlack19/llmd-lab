@@ -1,0 +1,151 @@
+name: LLMD CPU controller regression probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/slice-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    env:
+      BASE_SHA: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+    steps:
+      - name: Restore verified Ubuntu image
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: .vm-base-cache/
+          key: ubuntu-noble-amd64-base-v1-${{ env.BASE_SHA }}
+          fail-on-cache-miss: true
+      - name: Install QEMU and cloud-init tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ubuntu-keyring
+          test -c /dev/kvm
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --groups kvm llmd-vmhost
+      - name: Verify image and prepare fresh offline guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd .vm-base-cache
+          gpgv --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg SHA256SUMS.gpg SHA256SUMS
+          printf '%s  ubuntu-24.04-server-cloudimg-amd64.img\n' "$BASE_SHA" | sha256sum -c -
+          work=/var/tmp/llmd-ubuntu-boot
+          sudo install -d -o root -g llmd-vmhost -m0750 "$work"
+          sudo install -o root -g llmd-vmhost -m0440 ubuntu-24.04-server-cloudimg-amd64.img "$work/base.qcow2"
+          sudo qemu-img create -f qcow2 -F qcow2 -b "$work/base.qcow2" "$work/guest.qcow2" 12G
+          sudo chown llmd-vmhost:llmd-vmhost "$work/guest.qcow2"
+          sudo chmod 0600 "$work/guest.qcow2"
+          cd "$(mktemp -d)"
+          cat > user-data <<'EOF'
+          #cloud-config
+          hostname: llmd-boot-test
+          disable_root: true
+          ssh_pwauth: false
+          users: []
+          package_update: false
+          package_upgrade: false
+          write_files:
+            - path: /usr/local/sbin/llmd-preflight
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -euo pipefail
+                exec >/dev/ttyS0 2>&1
+                echo LLMD_UBUNTU_BOOT_BEGIN
+                cat /etc/os-release
+                uname -r
+                test "$(ls /sys/class/net | xargs)" = lo
+                test -z "$(ip route show default)"
+                test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+                test -f /sys/fs/cgroup/system.slice/cgroup.kill
+                test ! -e /dev/kvm
+                test ! -e /run/docker.sock
+                if findmnt -rn -t 9p,virtiofs,vboxsf,cifs,nfs,nfs4 | grep -q .; then exit 1; fi
+                cat /sys/fs/cgroup/cgroup.controllers
+                systemd --version | head -1
+                echo LLMD_UBUNTU_BOOT_PASS
+                unit=/etc/systemd/system/llmdsession.slice
+                cg=/sys/fs/cgroup/llmdsession.slice
+                snapshot() {
+                  echo "=== $1 ==="
+                  for p in /sys/fs/cgroup "$cg"; do
+                    for f in cgroup.controllers cgroup.subtree_control cgroup.events cpu.weight cpu.max memory.max memory.swap.max pids.max; do
+                      if test -f "$p/$f"; then echo "$p/$f: $(cat "$p/$f")"; fi
+                    done
+                  done
+                  systemctl show llmdsession.slice -p ControlGroup -p CPUAccounting -p CPUWeight -p DisableControllers -p ActiveState
+                }
+                printf '[Unit]\nDescription=Exclusive LLMD ordinary session slice\n[Slice]\nCPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\nMemorySwapMax=0\n' >"$unit"
+                systemctl daemon-reload
+                systemctl start llmdsession.slice
+                snapshot ORIGINAL
+                if grep -qw cpu "$cg/cgroup.controllers"; then echo ORIGINAL_CPU_PRESENT; else echo ORIGINAL_CPU_MISSING; fi
+                systemctl stop llmdsession.slice
+                printf 'CPUWeight=100\n' >>"$unit"
+                systemctl daemon-reload
+                systemctl start llmdsession.slice
+                snapshot CANDIDATE
+                for c in cpu memory pids; do grep -qw "$c" "$cg/cgroup.controllers"; done
+                test "$(cat "$cg/memory.swap.max")" = 0
+                test "$(cat "$cg/cpu.weight")" = 100
+                systemd-run --unit=llmd-probe-fixed --slice=llmdsession-probe.slice --property=CPUQuota=50% --property=MemoryMax=128M --property=MemorySwapMax=0 --property=TasksMax=16 --property=RuntimeMaxSec=30 /usr/bin/sleep 20
+                trap 'systemctl stop llmd-probe-fixed.service llmdsession-probe.slice llmdsession.slice || true' EXIT
+                child="$cg/llmdsession-probe.slice/llmd-probe-fixed.service"
+                for f in cpu.max memory.max memory.swap.max pids.max cgroup.events; do echo "$f: $(cat "$child/$f")"; done
+                awk 'NF==2 && $1!="max" && $1*2==$2{ok=1} END{exit !ok}' "$child/cpu.max"
+                test "$(cat "$child/memory.max")" = 134217728
+                test "$(cat "$child/memory.swap.max")" = 0
+                test "$(cat "$child/pids.max")" = 16
+                systemctl stop llmd-probe-fixed.service llmdsession-probe.slice llmdsession.slice
+                test ! -e "$cg"
+                echo LLMD_CPU_CONTROLLER_PROBE_PASS
+          runcmd:
+            - [/usr/local/sbin/llmd-preflight]
+          power_state:
+            mode: poweroff
+            delay: now
+            timeout: 60
+            condition: true
+          EOF
+          printf 'instance-id: llmd-boot-%s\nlocal-hostname: llmd-boot-test\n' "$GITHUB_RUN_ID" > meta-data
+          printf 'version: 2\nethernets: {}\n' > network-config
+          cloud-localds --network-config=network-config seed.img user-data meta-data
+          sudo install -o root -g llmd-vmhost -m0440 seed.img "$work/seed.img"
+          sudo install -o llmd-vmhost -g llmd-vmhost -m0600 /dev/null "$work/boot.log"
+      - name: Boot real Ubuntu and stream serial output
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=/var/tmp/llmd-ubuntu-boot
+          out="$RUNNER_TEMP/ubuntu-evidence"
+          mkdir -p "$out"
+          sudo tail -n +1 -F "$work/boot.log" &
+          tailpid=$!
+          trap 'kill "$tailpid" 2>/dev/null || true' EXIT
+          set +e
+          sudo -n -u llmd-vmhost timeout --kill-after=5s 240s qemu-system-x86_64 \
+            -no-user-config -nodefaults -machine q35,accel=kvm -cpu host,svm=off,vmx=off -smp 2 -m 3072 \
+            -display none -monitor none -nic none -no-reboot -serial "file:$work/boot.log" \
+            -drive "file=$work/guest.qcow2,format=qcow2,if=virtio" \
+            -drive "file=$work/seed.img,format=raw,if=virtio,readonly=on" \
+            -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny
+          rc=$?
+          set -e
+          sudo install -o "$(id -u)" -g "$(id -g)" -m0600 "$work/boot.log" "$out/boot.log"
+          echo "QEMU_EXIT=$rc"
+          test "$rc" -eq 0
+          grep -q "^LLMD_CPU_CONTROLLER_PROBE_PASS" "$out/boot.log"
+          sudo qemu-img check "$work/guest.qcow2"
+          test "$(sudo sha256sum "$work/base.qcow2" | cut -d' ' -f1)" = "$BASE_SHA"
+      - name: Preserve boot evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: slice-controller-evidence
+          path: ${{ runner.temp }}/ubuntu-evidence/
+          if-no-files-found: warn
+          retention-days: 7
